@@ -108,6 +108,19 @@ class Wire:
             except ssl.SSLWantWriteError:
                 select.select([], [self.sock], [], 1)
 
+    def close(self):
+        """Not while another thread is inside OpenSSL: that would go on with the number of the closed socket, which by then may be that of a file just opened,
+        and write its last packet into it (it happened: 24 bytes in rooms.json, and all speakers were forgotten). shutdown() wakes the one who reads."""
+        got = self.lock.acquire(timeout=1)
+        try:
+            self.sock.shutdown(socket.SHUT_RDWR)
+        except (OSError, ValueError):
+            pass
+        finally:
+            self.sock.close()
+            if got:
+                self.lock.release()
+
 
 # ---- the connection ---------------------------------------------------------------------------------------------------
 class Cast:
@@ -266,6 +279,6 @@ class Cast:
 
     def close(self):
         try:
-            self.wire.sock.close()
+            self.wire.close()
         except OSError:
             pass

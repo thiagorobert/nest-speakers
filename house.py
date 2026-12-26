@@ -110,8 +110,9 @@ class Seen:
             new = {"belong": sorted(belong[g["id"]]), "missed": {i: t for i, t in missed.items() if i in belong[g["id"]]}}
             if new != {"belong": g.get("belong") or [], "missed": g.get("missed") or {}}:
                 changed[g["id"]] = new
-        if changed:
-            rooms.save([{**r, **changed.get(r["id"], {})} for r in rooms.load()])
+        known = rooms.load() if changed else []
+        if known:                                       # a list that can't be read is not replaced by an empty one
+            rooms.save([{**r, **changed.get(r["id"], {})} for r in known])
         return belong
 
     def cover(self, free):

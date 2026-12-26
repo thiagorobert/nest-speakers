@@ -443,6 +443,32 @@ class Commands(WithStandin):
 
 
 class Parts(unittest.TestCase):
+    def test_a_closed_connection_writes_into_no_file(self):
+        """Its number is that of the next file at once. Before, the last packet of the thread that reads could end up there: 24 bytes in rooms.json."""
+        with tempfile.TemporaryDirectory() as d:
+            s = standin.Standin(f"127.{1 + os.getpid() % 250}.{50 + os.getpid() // 250 % 150}.240", folder=d)
+            self.addCleanup(s.close)
+            c = cast.Cast(s.host)
+            c.status()
+            with c.wire.lock:                           # another thread is inside OpenSSL
+                t = threading.Thread(target=c.close)
+                t.start()
+                time.sleep(0.05)
+                self.assertGreater(c.wire.sock.fileno(), -1, "closed under the other one's hands")
+            t.join(1)
+            self.assertEqual(c.wire.sock.fileno(), -1)
+            c.wait(lambda: c.lost, 1, "the thread that reads hangs on")
+            for _ in range(150):
+                c = cast.Cast(s.host)
+                c.status()
+                c.close()
+                fd, path = tempfile.mkstemp(dir=d)
+                with os.fdopen(fd, "wb") as f:
+                    time.sleep(0.001)
+                    f.write(b"mine")
+                with open(path, "rb") as f:
+                    self.assertEqual(f.read(), b"mine")
+
     def test_messages(self):
         m = {"type": "LOAD", "x": "ä" * 200}
         self.assertEqual(cast.unpack(cast.pack("a", "b", "urn:c", m)[4:]), ("a", "b", "urn:c", m))
