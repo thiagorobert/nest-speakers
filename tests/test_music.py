@@ -3,7 +3,7 @@
 import http.client, itertools, json, math, os, signal, struct, subprocess, sys, tempfile, threading, time, unittest, wave
 HERE = os.path.dirname(os.path.realpath(__file__)); ROOT = os.path.dirname(HERE)
 sys.dont_write_bytecode = True; sys.path[:0] = [ROOT, HERE]
-import cast, level, library, rooms, soundbox, standin                                                              # noqa: E402
+import cast, level, library, loudness, rooms, soundbox, standin                                                              # noqa: E402
 MUSIC, SPEAKER, COUNT, BIN = os.path.join(ROOT, "music"), os.path.join(ROOT, "speaker"), itertools.count(1), os.path.expanduser("~/.local/bin")
 RATE = 24000
 
@@ -60,7 +60,7 @@ class WithRoom(Collection):
         self.unit = f"music-test-{os.getpid()}-{n}"
         base = self.box.env if self.box else {"XDG_RUNTIME_DIR": self.tmp + "/run", "LANG": "C.UTF-8"}
         self.env = {**base, "PATH": f"{BIN}:/usr/bin:/bin", "HOME": self.tmp, "SPEAKER_CACHE": self.tmp + "/rooms.json", "SPEAKER_ALIASES": self.tmp + "/aliases", "SPEAKER_CLOSE": "0", "SPEAKER_SEARCH": "0", "SPEAKER_PROPERTIES": "Nice=15 CPUWeight=20",
-                    "SPEAKER_REPLIES": self.tmp + "/replies", "SPEAKER_DEBUG": "1", "MUSIC_FOLDER": self.folder, "MUSIC_INDEX": self.folder + "/.index.json", "MUSIC_UNIT": self.unit,
+                    "SPEAKER_REPLIES": self.tmp + "/replies", "SPEAKER_DEBUG": "1", "MUSIC_FOLDER": self.folder, "MUSIC_INDEX": self.folder + "/.index.json", "MUSIC_UNIT": self.unit, "MUSIC_LUFS": "off",
                     "SPEAKER_UNIT": "all-" + self.unit, "SPEAKER_SINK": "speaker_everything", "SPEAKER_PORT": str(20000 + (os.getpid() * 40 + n * 10) % 30000), **self.MORE}
         self.addCleanup(lambda: self.systemctl("stop", self.unit, self.unit + "-*", "all-" + self.unit))
 
@@ -285,10 +285,97 @@ class OnThisComputer(WithRoom):
         p.stdin.write(b"".join(struct.pack("<h", int(6000 * math.sin(2 * math.pi * 2500 * i / RATE))) for i in range(2 * RATE))); p.stdin.close()
         self.until(lambda: self.loud() < level * 0.2, 2); self.assertGreater(part(self.last(), 2500), 3500); p.wait(); os.unlink(self.box.run_dir + "/say.pid"); self.until(lambda: self.loud() > level * 0.8, 3)
 
+    def test_songs_are_equally_loud_here_too(self):
+        folder = self.tmp + "/uneven"; uneven(folder); self.env.update(MUSIC_FOLDER=folder, MUSIC_INDEX=folder + "/.index.json", MUSIC_LUFS="-14"); self.music("measure"); level = EVEN * 0.45 ** 3 * 0.707
+        self.music("play", "shout", "then", "whisper"); self.until(lambda: self.loud((300, 900)) > level * 0.8); time.sleep(1.2); a = lufs(bytes(self.heard[-48000:]))
+        self.music("next"); self.until(lambda: self.loud((1300, 1900)) > level * 0.5); time.sleep(1.2); b = lufs(bytes(self.heard[-48000:])); print("a loud and a quiet song on this computer:", round(a - b, 1), "LU apart"); self.assertLess(abs(a - b), 1.5)
+
     def test_with_all_the_sound_on_a_speaker_it_goes_there(self):
         r = subprocess.run([SPEAKER, "everything", "studio"], env={**self.env, "SPEAKER_SAY": "/bin/true"}, capture_output=True, text=True); self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.music("play", "low", "in", "studio"), "Playing Low by The Tones, on Test studio."); live = self.s.lives[-1]; self.until(lambda: max(part(live.sound()[-9600:], f, 48000) for f in range(300, 1200, 100)) > 300)
         subprocess.run([SPEAKER, "everything", "off"], env=self.env, capture_output=True); self.until(lambda: self.loud() > 300, 3)
+
+
+EVEN = 6300                                              # a tone of 300 to 900 Hz that is as loud as TARGET has about this level
+UNEVEN = [("Uneven/01 - Shout.mp3", 300, 26000, 0), ("Uneven/02 - Whisper.mp3", 1300, 1500, 0), ("Uneven/03 - Murmur.ogg", 2000, 1800, 0), ("Uneven/04 - Roar.wma", 500, 26000, 0), ("Uneven/05 - Bang.mp3", 900, 1500, 13000)]
+
+
+def uneven(folder):
+    """Songs that are 25 dB apart; the last is quiet but for one bang."""
+    for name, hz, loud, bang in UNEVEN:
+        path = os.path.join(folder, name); os.makedirs(os.path.dirname(path), exist_ok=True); x = climbing(hz, 7, loud); n = 6 * RATE * 2
+        if bang: x = x[:n] + climbing(hz, 0.05, bang) + x[n + 2400:]
+        with wave.open(folder + "/x.wav", "wb") as w: w.setnchannels(1); w.setsampwidth(2); w.setframerate(RATE); w.writeframes(x)
+        subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", folder + "/x.wav", path], check=True); os.unlink(folder + "/x.wav")
+
+
+def tone_level(pcm):
+    """Of a tone, also when its pitch changes in this piece."""
+    x = struct.unpack(f"<{len(pcm) // 2}h", pcm); return math.sqrt(2 * sum(v * v for v in x) / len(x))
+
+
+def lufs(pcm):
+    r = subprocess.run(["ffmpeg", "-hide_banner", "-nostats", "-f", "s16le", "-ar", str(RATE), "-ac", "1", "-i", "-", "-af", "ebur128=framelog=quiet:dualmono=true", "-f", "null", "-"], input=pcm, capture_output=True).stderr.decode()
+    return float(r[r.rindex("I:") + 2:].split()[0])
+
+
+class EquallyLoud(VoiceOver):
+    """loudness.py: songs of 25 dB apart are heard equally loud, and what has not been measured plays at once."""
+    MORE = {"MUSIC_LUFS": "-14"}
+
+    def setUp(self): super().setUp(); self.folder = self.tmp + "/uneven"; uneven(self.folder); self.env.update(MUSIC_FOLDER=self.folder, MUSIC_INDEX=self.folder + "/.index.json"); self.measured = self.folder + "/loudness.jsonl"
+
+    def heard_at(self, hz):
+        """(the level of the tone, the loudness in LUFS) of a second of this song."""
+        self.until(lambda: len(self.now(seconds=1)) == 48000 and pitch(self.now()) in range(hz, hz + 300, 100)); n = self.now(seconds=1); return tone_level(n[-4800:]), lufs(n)
+
+    def tone(self, seconds): return b"".join(struct.pack("<h", int(6000 * math.sin(2 * math.pi * 2500 * i / RATE))) for i in range(int(seconds * RATE)))
+
+    def test_all_measured(self):
+        self.assertIn("5 songs measured.", self.music("measure")); self.assertEqual(self.music("measure"), "0 songs measured."); self.music("play", "uneven", "in", "studio"); all_ = []
+        for name, hz, *_ in UNEVEN: all_.append(self.heard_at(hz)); name == UNEVEN[-1][0] or self.music("next")
+        print("26000, 1500, 1800, 26000 and (with a bang) 1500 are heard at", [round(b, 1) for _, b in all_], "LUFS")
+        for _, b in all_[:4]: self.assertAlmostEqual(b, -14, delta=1.5)
+        self.assertTrue(2000 < all_[4][0] < 1500 * 32768 / 13000, all_[4])                                              # only so far that the bang is not clipped
+        kinds = {url.rsplit("/", 1)[1]: k for url, k in self.s.kinds}; self.assertEqual([kinds[str(k)] for k in range(5)], [b"ID3\x04", b"ID3\x04", b"fLaC", b"fLaC", b"ID3\x04"])
+
+    def test_not_measured_it_plays_at_once_and_does_not_change_after_a_voice(self):
+        self.music("play", "shout", "then", "whisper", "in", "studio"); self.assertGreater(self.heard_at(300)[0], 24000)
+        self.until(lambda: os.path.exists(self.measured) and len(open(self.measured).readlines()) == 2); self.assertEqual(self.pcm(self.tone(0.8)).wait(12), 0); time.sleep(0.5); self.assertGreater(tone_level(self.now()), 24000)
+        self.music("next"); self.assertAlmostEqual(self.heard_at(1300)[1], -14, delta=1.5)                          # measured meanwhile
+
+    def test_a_voice_over_a_song_that_is_turned_down(self):
+        self.music("measure"); self.music("play", "shout", "in", "studio"); self.heard_at(300); began = self.s.heard[0][0]; t = time.monotonic(); self.assertEqual(self.pcm(self.tone(1.6)).wait(12), 0); time.sleep(0.7)
+        for at, second, _ in self.places(t): self.assertAlmostEqual(at - began - 0.5, second, delta=1.1)               # it keeps its place
+        under = next(pcm for _, _, pcm in self.s.heard if part(pcm[:4800], 2500) > 1500)[4800:9600]; quiet = sum(part(under, 300 + 100 * k) for k in range(7)); print("under the voice", round(quiet)); self.assertTrue(EVEN * 0.15 * 0.8 < quiet < EVEN * 0.15 * 1.5, quiet)
+        self.assertTrue(EVEN * 0.8 < tone_level(self.now()) < EVEN * 1.2, tone_level(self.now()))
+
+
+for name in [n for n in dir(VoiceOver) if n.startswith("test_")]: setattr(EquallyLoud, name, None)                     # those are done
+
+
+class Turned(unittest.TestCase):
+    """The frames of an mp3 turned up or down: nothing else changes in the file, and the sound is the same, only louder or quieter."""
+    def test_all_kinds(self):
+        with tempfile.TemporaryDirectory() as t:
+            with wave.open(t + "/x.wav", "wb") as w: w.setnchannels(1); w.setsampwidth(2); w.setframerate(RATE); w.writeframes(climbing(300, 4, 6000))
+            def level_of(data): return [float(line.rsplit(b" ", 1)[1]) for line in subprocess.run(["ffmpeg", "-hide_banner", "-f", "mp3", "-i", "-", "-af", "astats=measure_perchannel=none", "-f", "null", "-"], input=data, capture_output=True).stderr.splitlines() if b"RMS level dB" in line or b"Number of samples" in line]
+            for kind in ("-ar 44100 -ac 2 -b:a 128k", "-ar 44100 -ac 2 -q:a 4", "-ar 48000 -ac 1 -b:a 320k", "-ar 32000 -ac 2 -joint_stereo 0", "-ar 22050 -ac 1", "-ar 24000 -ac 2 -q:a 2", "-ar 11025 -ac 1", "-ar 8000 -ac 2"):
+                subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", t + "/x.wav", *kind.split(), "-metadata", "title=\u00ff\u00fb", t + "/x.mp3"], check=True); data = open(t + "/x.mp3", "rb").read(); was = level_of(data)
+                for by in (-5, 4):
+                    out = bytearray(data); share = loudness.turn(out, by); now = level_of(out); self.assertEqual(len(out), len(data)); self.assertGreater(share, 0.99, kind); self.assertAlmostEqual(now[0] - was[0], by * loudness.STEP, delta=0.1, msg=kind); self.assertEqual(now[1:], was[1:])
+                    loudness.turn(out, -by); self.assertEqual(out, data, kind)
+
+    def test_what_is_no_mp3(self):
+        for data in (b"", b"\xff", b"ID3", bytes(5000), os.urandom(20000), b"\xff\xfb\x90\x00" * 300): out = bytearray(data); share = loudness.turn(out, 3); self.assertEqual(len(out), len(data)); self.assertLess(share, 0.9)
+
+    def test_the_checksum(self): self.assertEqual(loudness.checksum(b"123456789"), 0xaee7)                              # CRC-16 as in the standard
+
+    def test_how_far(self):
+        for it, by in ((None, 0), ((None, None, None), 0), ((-9.0, 0.5, False), -5.0), ((-9.0, 21.0, False), -5.0), ((-23.0, -12.0, False), 9.0), ((-23.0, -4.0, False), 3.0), ((-14.0, 1.0, True), 0), ((-20.0, 0.4, False), 0), ((-50.0, -40.0, False), 15.0)):
+            mp3 = loudness.gain(it, True); self.assertAlmostEqual(loudness.gain(it), by, msg=it); self.assertLessEqual(abs(mp3 - by), loudness.STEP, it)
+            if mp3 > 0: self.assertLessEqual(it[1] + mp3, loudness.PEAK + 1e-9)                                         # what goes up is not clipped; for its peak alone nothing goes down
+            self.assertFalse(by == 0 and mp3 < 0, it)
 
 
 class Rooms(unittest.TestCase):

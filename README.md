@@ -21,6 +21,7 @@ voice over the music, then the whole house, and most of the work went into keepi
   over music. The voice has a level of its own there, and the music comes back as loud as it was.
 - Six old speakers play our own music in the whole house. Without a group they start 26 to 43 ms apart at best, 0.2 s at worst;
   with a group they keep step by themselves.
+- Loud and quiet songs play about equally loud: ours were up to 26 dB apart. Each file is measured once and never changed.
 - Speaker groups fall apart now and then, in the middle of a song too. A small watcher brings a silent speaker back, in tests
   after 7 to 11 seconds and at the right place in the song.
 - All the sound of the computer can go to a room, with a delay of 0.44 s: fine for music, not for films.
@@ -46,6 +47,7 @@ voice over the music, then the whole house, and most of the work went into keepi
 
     echo ~/Music > ~/.config/speaker/music-folder # only if your music is somewhere else (mkdir -p ~/.config/speaker first)
     music play some artist in kitchen
+    music measure                                 # once, may take hours: how loud each song is. Also happens bit by bit while you listen
 
 `speaker --help` and `music --help` list all commands. Names of your own for rooms, groups, how it works and what was measured:
 [docs/details.md](docs/details.md).

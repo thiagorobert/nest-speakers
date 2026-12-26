@@ -6,8 +6,8 @@ Here     this computer plays them, on whatever output it uses now.
 Each listens on a socket of its own: one line of JSON asks (play, go, pause, resume, next, stop, what, voice), one line answers. After
 "voice" comes the voice, as raw sound: a speaker can play only one thing, so the voice goes out with the song mixed under it,
 quietly, and the song goes on behind it from the place it has reached by then."""
-import json, os, re, select, signal, socket, struct, subprocess, tempfile, threading, time, warnings
-import cast, everything, level, library, rooms, stream
+import json, os, re, select, signal, socket, struct, subprocess, tempfile, threading, time, warnings, zlib
+import cast, everything, level, library, loudness, rooms, stream
 with warnings.catch_warnings():
     warnings.simplefilter("ignore")
     import audioop
@@ -20,6 +20,7 @@ HERE_LEVEL = 45                                         # %, the same for our st
 LEFT_PAUSED_S = 2 * 3600                                # paused for this long: over
 RATE = 44100
 GROUP_HOLE_S = 1.36                                     # a group of speakers needs so long from one piece to the next (measured)
+MEASURED = 3                                            # songs ahead whose loudness is measured
 STEP_S, STEP_OFF_S = 6, 0.15                            # several teams: how often they compare, and how far apart they may be
 STEADY_S, FAR_BEHIND_S = 3, 8                           # for this long after a change a speaker tells wrong positions; more than this behind: it jumps
 COUNT_S = 2                                             # how often a team is asked who belongs to it now
@@ -203,6 +204,7 @@ class Request:
 class Player:
     def __init__(self, place, queue, debug):
         self.place, self.debug, self.over, self.todo, self.news = place, debug, None, [], threading.Event()
+        self.measured_songs = loudness.Known()
         self.take(queue)
         for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
             signal.signal(s, lambda *_: self.end(""))
@@ -210,6 +212,49 @@ class Player:
     def take(self, queue):
         self.name, self.songs, self.i, self.hold = queue["name"], queue["songs"], 0, bool(queue.get("hold"))
         self.ident, self.first = queue.get("id"), queue.get("from") or (0, 0.0)         # which `play` it comes from; the song and the place in it to begin with
+        self.gains = {}
+
+    # -- songs equally loud (loudness.py)
+    def as_it_is(self, song):
+        """Is the file played as it is, not converted?"""
+        return True
+
+    def louder(self, song):
+        """dB to play it with. This stays while it plays: also when it has been measured only meanwhile, a song does not change after a voice."""
+        return self.gained(song)[0]
+
+    def gained(self, song):
+        """(dB to play it with, dB for ffmpeg when it makes two channels of it)"""
+        if song["path"] not in self.gains:
+            it = self.measured_songs(song["path"])
+            by = loudness.gain(it, mp3=song["codec"] == "mp3" and library.kind(song["path"]) == ".mp3")
+            by = by if abs(by) >= loudness.LEAST else 0.0
+            return self.gains.setdefault(song["path"], (by, round(by + (loudness.ONE_ON_TWO if it and it[2] else 0), 1)))
+        return self.gains[song["path"]]
+
+    def only(self, i):
+        """From now on this song plays: for all others it is decided anew."""
+        self.gains = {p: by for p, by in self.gains.items() if p == self.songs[i]["path"]}
+
+    def look_ahead(self):
+        """Beside the music: how loud the next songs are, and then this one, for another time. Nobody waits for it."""
+        done = None
+        while self.over is None:
+            songs, i = self.songs, self.i
+            if done == (id(songs), i) or i >= len(songs):       # (another queue comes just now)
+                time.sleep(0.5)
+                continue
+            try:
+                for song in [*songs[i + 1:i + 1 + MEASURED], songs[i]]:
+                    if self.over is None and self.songs is songs and self.i == i:
+                        loudness.measure(song["path"], self.measured_songs)
+                        self.ready(songs[i + 1:i + 2])
+            except OSError as e:
+                self.debug("not measured:", e)
+            done = id(songs), i
+
+    def ready(self, songs):
+        """Make the files of these before they are asked for."""
 
     def end(self, why):
         self.over = why if self.over is None else self.over
@@ -288,6 +333,7 @@ class Player:
             self.listen()
             self.load(*self.first)
             self.begun()
+            threading.Thread(target=self.look_ahead, daemon=True).start()
             everything.tell_systemd("READY=1")
             while self.over is None:
                 everything.tell_systemd("WATCHDOG=1")
@@ -314,11 +360,12 @@ class Player:
 
 # ---- in a room -------------------------------------------------------------------------------------------------------------------------------
 class Bed:
-    """The song under the voice: quiet raw sound from one place in it on. ratio(): how much quieter still, because the voice has a higher level."""
-    def __init__(self, song, at, rate, hole=stream.HOLE_S, ratio=lambda: 1.0):
+    """The song under the voice: quiet raw sound from one place in it on. ratio(): how much quieter still, because the voice has a higher level.
+    gain: the dB that the song itself is played with."""
+    def __init__(self, song, at, rate, hole=stream.HOLE_S, ratio=lambda: 1.0, gain=0.0):
         self.rate, self.used, self.hole, self.ratio = rate, 0, hole, ratio
         self.p = subprocess.Popen(["ffmpeg", "-v", "quiet", "-ss", f"{at:.2f}", "-i", "file:" + full(song), "-vn", "-f", "s16le", "-ac", "1", "-ar", str(rate),
-                                   "-af", f"volume={DUCK}", "-"], stdout=subprocess.PIPE, stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                                   "-af", f"volume={DUCK * 10 ** (gain / 20):.4f}", "-"], stdout=subprocess.PIPE, stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
     def under(self, voice):
         """The voice with the song under it."""
@@ -456,41 +503,65 @@ class InRoom(Player):
                 return self.voice_body(h, int(m[3]))
             if m and m[1] == "g" and int(m[2]) == self.of and int(m[3]) < len(self.songs):
                 song = self.songs[int(m[3])]
-                plays, kind = PLAYS.get(song["codec"], ((), ""))
-                if library.kind(song["path"]) in plays:
-                    return stream.file_body(full(song), kind)(h, "")
-                return stream.file_body(self.converted(int(m[3]), song), "audio/flac")(h, "")
+                return stream.file_body(self.made(song) if self.louder(song) or not self.as_it_is(song) else full(song), self.kind(song))(h, "")
         except OSError as e:
             self.debug("can't give out", rest, e)
         h.send_response(404)
         h.send_header("Content-Length", "0")
         h.end_headers()
 
-    def converted(self, i, song):
+    def as_it_is(self, song):
+        return library.kind(song["path"]) in PLAYS.get(song["codec"], ((),))[0]
+
+    def kind(self, song):
+        """What to call the file that the speaker gets. An mp3 stays one, louder or not."""
+        return PLAYS[song["codec"]][1] if self.as_it_is(song) and (song["codec"] == "mp3" or not self.louder(song)) else "audio/flac"
+
+    def made(self, song):
+        """The file of a song as the speaker can play it, and as loud as the others."""
+        by, mp3 = self.louder(song), self.kind(song) == PLAYS["mp3"][1]
+        out = os.path.join(self.box.name, f"{zlib.crc32(os.fsencode(song['path'])):08x}{by:+.1f}.{'mp3' if mp3 else 'flac'}")
+        if os.path.exists(out):                         # the song that plays does not wait while the next one is made
+            os.utime(out)
+            return out
         with self.converting:                           # asked for twice: once is enough
-            out = os.path.join(self.box.name, f"{self.of}-{i}.flac")
-            if not os.path.exists(out):
-                for old in sorted(os.scandir(self.box.name), key=lambda e: e.stat().st_mtime)[:-2]:
-                    os.unlink(old.path)
-                t = time.monotonic()
-                r = subprocess.run(["ffmpeg", "-v", "error", "-i", "file:" + full(song), "-vn", "-ac", "2", "-ar", str(RATE), "-sample_fmt", "s16", "-compression_level", "1",
-                                    "-f", "flac", out + ".part"], stdin=subprocess.DEVNULL, capture_output=True, timeout=120)
+            if os.path.exists(out):
+                return out
+            for old in sorted(os.scandir(self.box.name), key=lambda e: e.stat().st_mtime)[:-2]:
+                os.unlink(old.path)
+            t = time.monotonic()
+            if mp3:
+                data = loudness.read(full(song))
+                loudness.turn(data, round(by / loudness.STEP))
+                with open(out + ".part", "wb") as f:
+                    f.write(data)
+            else:
+                r = subprocess.run(["ffmpeg", "-v", "error", "-i", "file:" + full(song), "-vn", "-af", f"volume={self.gained(song)[1]}dB", "-ac", "2", "-ar", str(RATE), "-sample_fmt", "s16",
+                                    "-compression_level", "1", "-f", "flac", out + ".part"], stdin=subprocess.DEVNULL, capture_output=True, timeout=120)
                 if not os.path.exists(out + ".part") or os.path.getsize(out + ".part") < 10000:
                     raise OSError(r.stderr.decode("utf-8", "replace")[-200:])
-                os.rename(out + ".part", out)
-                self.debug("converted", song["path"], round(time.monotonic() - t, 2), "s")
+            os.rename(out + ".part", out)
+            self.debug("made", song["path"], f"{by:+.1f} dB,", round(time.monotonic() - t, 2), "s")
             return out
+
+    def ready(self, songs):
+        for song in songs:
+            try:
+                if self.louder(song) or not self.as_it_is(song):
+                    self.made(song)
+            except (OSError, subprocess.SubprocessError) as e:
+                self.debug("can't make", song["path"], e)
 
     def item(self, i, at=0.0, wait=False):
         s = self.songs[i]
-        kind = PLAYS[s["codec"]][1] if library.kind(s["path"]) in PLAYS.get(s["codec"], ((),))[0] else "audio/flac"
         about = {k: v for k, v in (("title", s["title"]), ("artist", s["artist"]), ("albumName", s["album"])) if v}
-        return {"media": {"contentId": f"{self.url}/g{self.of}/{i}", "contentType": kind, "streamType": "BUFFERED", "metadata": {"metadataType": 3, **about}},
+        return {"media": {"contentId": f"{self.url}/g{self.of}/{i}", "contentType": self.kind(s), "streamType": "BUFFERED", "metadata": {"metadataType": 3, **about}},
                 "autoplay": not wait, "preloadTime": 20, **({"startTime": round(at, 2)} if at > 0.05 else {})}
 
     # -- the speaker
     def open(self):
         self.of = 0
+        threading.Thread(target=self.ready, args=(self.songs[self.first[0]:][:1],), daemon=True).start()        # while the speaker makes ready too
         self.gently(self.members or [self.room])
         self.told()
         self.listeners()
@@ -562,6 +633,7 @@ class InRoom(Player):
     def load(self, i, at=0.0, wait=False):
         """Play from this place on."""
         self.of += 1
+        self.only(i)
         self.begin = i, at
         self.i, self.loaded, self.since = i, min(len(self.songs), i + AHEAD), time.monotonic()
         self.c.queue_items(self.app, [self.item(k, at if k == i else 0, k == i and (wait or self.hold)) for k in range(i, self.loaded)], timeout=0)
@@ -1030,7 +1102,7 @@ class InRoom(Player):
                     return r.answer(code=1)
         self.turn += 1
         self.longest = 0.0
-        self.voice = v = {"turn": self.turn, "speech": speech, "bed": Bed(song, at + self.LEAD_S, speech.rate, self.hole, loud.ratio if loud else lambda: 1.0) if playing else None,
+        self.voice = v = {"turn": self.turn, "speech": speech, "bed": Bed(song, at + self.LEAD_S, speech.rate, self.hole, loud.ratio if loud else lambda: 1.0, self.louder(song)) if playing else None,
                           "given": [], "tail": False, "one": threading.Lock(), "loud": loud, "own": own}
         copy = self.copy(speech.rate)
         self.debug("the voice, over", song["title"], "at", round(at, 1), "by " + who["name"] if team else "")
@@ -1200,8 +1272,10 @@ class Here(Player):
 
     def load(self, i, at=0.0):
         self.shut()
+        self.only(i)
         self.i, self.done, self.still = i, int(at * RATE) * 4, False
-        self.song = subprocess.Popen(["ffmpeg", "-v", "quiet", "-ss", f"{at:.2f}", "-i", "file:" + full(self.songs[i]), "-vn", "-f", "s16le", "-ac", "2", "-ar", str(RATE), "-"],
+        self.song = subprocess.Popen(["ffmpeg", "-v", "quiet", "-ss", f"{at:.2f}", "-i", "file:" + full(self.songs[i]), "-vn", "-af", f"volume={self.gained(self.songs[i])[1]}dB",
+                                      "-f", "s16le", "-ac", "2", "-ar", str(RATE), "-"],
                                      stdout=subprocess.PIPE, stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
     def shut(self):

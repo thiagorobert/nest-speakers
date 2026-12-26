@@ -14,6 +14,8 @@ __doc__ = """music: play the music of this computer, here or on the speakers in 
   music save <name>: ... then ... then ...            a list of these songs
   music lists                                         which there are (files in ~/.config/speaker/lists)
   music index                                         look for new files now (play and find do it too)
+  music measure                                       how loud every song is, so that all play equally loud: hours the first time, may be
+                                                      ended at any time. Without it, songs are measured shortly before they play
 
 The words may be misheard: "Trico quest" finds A Tribe Called Quest. A room is part of a speaker's name, or a word from
 ~/.config/speaker/rooms. "in house" or "everywhere" is all of them, also the name of a speaker group. Without a room the music plays on this computer. How loud: speaker volume <room> 30.
@@ -23,7 +25,7 @@ import importlib.machinery, importlib.util, json, os, random, re, sys, time, typ
 HERE = os.path.dirname(os.path.realpath(__file__))
 sys.dont_write_bytecode = True
 sys.path.insert(0, HERE)
-import cast, closer, house, keeper, level, rooms                                                                          # noqa: E402
+import cast, closer, house, keeper, level, loudness, rooms                                                                          # noqa: E402
 
 ME = os.path.join(HERE, "music")
 LISTS = os.environ.get("MUSIC_LISTS") or os.path.expanduser("~/.config/speaker/lists")
@@ -437,6 +439,13 @@ def index(words):
     print(f"{many(len(songs), 'song')}.")
 
 
+def measure(words):
+    def told(done, of):
+        if done % 100 == 0:
+            print(f"{done} of {many(of, 'song')}", flush=True)
+    print(f"{many(loudness.measure_all(told), 'song')} measured.")
+
+
 # ---- the services ----------------------------------------------------------------------------------------------------------------------------
 def serve(place):
     import jukebox
@@ -522,7 +531,7 @@ def main(argv):
         return keeper.Keeper(ME, argv[1], speaker()).run()
     if argv[0] == "--tidy":
         return tidy(argv[1])
-    commands = {"play": play, "pause": pause, "resume": resume, "next": next_, "stop": stop, "what": what, "find": find, "index": index, "save": save, "lists": lists_}
+    commands = {"play": play, "pause": pause, "resume": resume, "next": next_, "stop": stop, "what": what, "find": find, "index": index, "measure": measure, "save": save, "lists": lists_}
     if argv[0] not in commands:
         print(f"There is no command {argv[0]}. There is {rooms.listed(list(commands))}.")
         return 2

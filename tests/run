@@ -11,7 +11,7 @@ wave() {        # file Class...: these at once
 }
 for part in "${@:-speaker music everything house dictating kept level}"; do for p in $part; do case $p in
   speaker) wave speaker Speaking NotNow Stopping Closing Commands Parts ;;
-  music) wave music InARoom Around Library Rooms; wave music VoiceOver OnThisComputer ;;
+  music) wave music InARoom Around Library Rooms; wave music VoiceOver OnThisComputer EquallyLoud Turned ;;
   everything) wave everything Switching Ends Killed Voice Room ;;
   house) wave house OneTeam NotAll SeveralTeams Floors Cover Names InStep Entry; wave house MusicEverywhere RepliesDuringMusic MusicGoesOn MusicInTeams ;;
   dictating) wave house HereOnly HereOnlyLeading HereWhileTheTeamChanges HereALateOne HereDuringAReply HereItSpeaksAlone HereWithoutAConnection ;;

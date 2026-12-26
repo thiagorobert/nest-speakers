@@ -68,6 +68,13 @@ team: the identity of a group means nothing there. It is read when the music sta
   certain likeness it says what comes closest instead of playing something.
 - **In a room** (`jukebox.InRoom`, user unit `music-<id>`): the speaker fetches the files itself from a web server in that service, which answers only this
   speaker, at a random address, and only with songs of the queue. What the speaker can't play (wma, old mpeg) becomes FLAC on the way.
+- **Songs equally loud** (`loudness.py`): in our collection the files differ by up to 26 dB. How loud a song is as a whole (EBU R128) and its true peak are measured once, beside the
+  music at the lowest priority: the next three songs, then the one that plays, or all with `music measure` (about 2 s of one processor core for a song; it may be ended and goes on
+  where it was). The results are in `~/.cache/speaker/loudness.jsonl`. Each song is played at -14 LUFS (`MUSIC_LUFS`); a quiet one goes up only as far as its peak stays below -1 dB,
+  and nothing goes down for its peak alone. An mp3 is not converted: the level that each of its frames carries is changed, in steps of 1.5 dB, in 0.02 to 0.1 s; its size and every place
+  in it stay as they are. Other kinds become FLAC when they need more than 1 dB (1 to 2 s for a song, done while the one before it plays). Your files are only read.
+  A song that has not been measured plays at once, as it is, and does not change while it plays. The song under the voice and the music on this computer follow the same measure.
+  `MUSIC_LUFS=off` in the service's environment leaves all as it is.
 - **The voice over it:** the speaker plays one thing at a time. So the voice goes out in pieces with the song mixed under it 16 dB lower, and
   the song is queued behind the last piece, from the place it has reached by then.
 - **The voice has a level of its own, also over music** (`level.py`): `--volume` of the replies. The song stops, the level changes, the voice speaks, the level goes back, the song
@@ -119,9 +126,10 @@ Two files in `$XDG_RUNTIME_DIR` let other programs of yours tell it to be quiet.
 | `rooms.py`, `house.py` | which address is which room; many speakers as one: teams, and one start for all |
 | `stream.py` | the web server for one speaker, and the cutting of speech |
 | `jukebox.py`, `library.py` | the services that play music; index and matching |
+| `loudness.py` | how loud a song is, and an mp3 louder or quieter |
 | `everything.py` | the service for all the sound |
 | `level.py` | the levels of the voice and of the music on one speaker |
 | `closer.py`, `keeper.py` | closes the idle player; sees to it that music plays on every speaker |
 | `standin.py`, `tests/soundbox.py` | for the tests: a pretend speaker, and a sound system of its own |
-| `tests/run [part]` | all tests, or one of `speaker music everything house dictating kept level`: 10 to 90 s each |
+| `tests/run [part]` | all tests, or one of `speaker music everything house dictating kept level`: 10 s to 2 minutes each |
 | `tests/real_house.py <room>` | plays a song of silence on your real speakers for a minute and tells what they did |
