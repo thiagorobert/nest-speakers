@@ -436,6 +436,7 @@ class InRoom(Player):
         self.room, self.c, self.remember, self.copy = room, c, remember, copy
         self.near, self.recording = {}, everything.Dictation()                          # the speakers that the microphone hears
         self.app = self.server = self.voice = None
+        self.sung, self.begin = None, (0, 0.0)              # the last song that was heard; the one that was loaded, and from where on
         self.longest = 0.0                                  # of the pieces of the last voice, in seconds
         self.stepping, self.changed, self.last, self.known, self.measured, self.compared, self.steps = False, 0.0, None, None, 0.0, 0.0, 0
         self.turn, self.loaded, self.errors, self.since, self.asked_at, self.glass, self.quiet = 0, 0, 0, 0.0, 0.0, False, None
@@ -561,6 +562,7 @@ class InRoom(Player):
     def load(self, i, at=0.0, wait=False):
         """Play from this place on."""
         self.of += 1
+        self.begin = i, at
         self.i, self.loaded, self.since = i, min(len(self.songs), i + AHEAD), time.monotonic()
         self.c.queue_items(self.app, [self.item(k, at if k == i else 0, k == i and (wait or self.hold)) for k in range(i, self.loaded)], timeout=0)
 
@@ -594,6 +596,12 @@ class InRoom(Player):
             return 0.0
         m = self.c.media
         return float(m.get("currentTime") or 0) + (time.monotonic() - m["at"] if m.get("playerState") == "PLAYING" else 0)
+
+    def reached(self):
+        """How far the song is, also before it is heard: between two songs a speaker tells the new song already, but still the place in the old one."""
+        if self.state() in ("PLAYING", "PAUSED") or self.sung == (self.of, self.mine()):
+            return self.position()
+        return self.begin[1] if self.mine() == self.begin[0] + 1 else 0.0
 
     def paused(self):
         return self.state() == "PAUSED"
@@ -662,7 +670,7 @@ class InRoom(Player):
         """The leader of the team is gone. The others find a new one by themselves within some seconds, and the music goes on there from where it was."""
         import house
         end, was = time.monotonic() + 60, self.room["host"]
-        i, at = (self.i, self.position() if self.mine() else 0.0) if i is None else (i, at)
+        i, at = (self.i, self.reached()) if i is None else (i, at)
         paused = self.state() == "PAUSED"
         self.c.close()
         while time.monotonic() < end:
@@ -707,7 +715,7 @@ class InRoom(Player):
         if number:
             self.i = number - 1
         if number and state == "PLAYING":
-            self.since = now
+            self.since, self.sung = now, (self.of, number)
             if self.position() > 5:
                 self.errors = 0
             if self.loaded < len(self.songs) and self.i >= self.loaded - 4:
@@ -1005,7 +1013,7 @@ class InRoom(Player):
                 loud = None
         own = bool(loud) and loud.wanted is not None
         # (between two songs it says neither PLAYING nor PAUSED: the music goes on after the voice all the same)
-        playing, i, at, song, clock = self.state() != "PAUSED" and bool(self.mine()), self.i, self.position(), self.songs[self.i], time.monotonic()
+        playing, i, at, song, clock = self.state() != "PAUSED" and bool(self.mine()), self.i, self.reached(), self.songs[self.i], time.monotonic()
         team, was = None, at
         if who:
             team = self.c, self.app, self.hole
@@ -1139,7 +1147,7 @@ class InRoom(Player):
                     then, length = at + self.LEAD_S + v["bed"].seconds(), self.songs[i]["seconds"]
                     if length and then > length - 1 and i + 1 < len(self.songs):
                         i, then = i + 1, 0.0
-                    self.loaded, self.since = i + 1, now
+                    self.loaded, self.since, self.begin = i + 1, now, (i, then)
                     self.debug("the song again at", round(then, 2), "after pieces of", [round((len(b) / 2) / speech.rate, 2) for b in v["given"]], "s, tail", v["tail"])
                     self.c.queue_items(self.app, [self.item(i, then)], insert=True, timeout=0)
             with self.c.changed:

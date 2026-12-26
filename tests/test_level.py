@@ -4,7 +4,7 @@ import json, os, re, signal, subprocess, sys, time, unittest
 HERE = os.path.dirname(os.path.realpath(__file__))
 sys.dont_write_bytecode = True
 sys.path[:0] = [os.path.dirname(HERE), HERE]
-import cast, level, test_house, test_music                                                                  # noqa: E402
+import cast, level, standin, test_house, test_music                                                                  # noqa: E402
 from test_house import BOOKCASE, DOOR, HALL, KITCHEN, SHELF, SUNG, WINDOW, tone                                                     # noqa: E402
 
 MUSIC, VOICE = 0.3, 0.7                                 # the levels
@@ -211,6 +211,27 @@ class BetweenTwoSongs(Levels):
         self.until(lambda: self.team.media and self.team.media.get("idleReason") == "FINISHED")
         self.assertEqual(self.reply(0.8).wait(15), 0)
         self.sings()
+        self.each_at_its_own()
+
+
+    def test_it_comes_while_the_next_song_is_loaded(self):
+        """The speaker tells the new song then, and still the place in the old one: the new one begins at its beginning all the same."""
+        fetch = standin.Play.fetch
+        self.addCleanup(setattr, standin.Play, "fetch", fetch)
+
+        def slowly(play, url):
+            if url.endswith("/1"):
+                standin.Play.fetch = fetch
+                time.sleep(2)
+            return fetch(play, url)
+        standin.Play.fetch = slowly
+        self.music("play", "short", "then", "low", "in", "house")
+        self.until(lambda: self.team.media and self.team.media["playerState"] == "BUFFERING" and self.team.media["media"]["contentId"].endswith("/1"))
+        self.assertGreater(self.team.media["currentTime"], 1.5)
+        self.assertEqual(self.reply(0.8).wait(15), 0)
+        self.sings()
+        self.until(lambda: len(self.pieces()[-1][3]) > 9600)
+        self.assertLess(test_music.pitch(self.pieces()[-1][3][4800:9600], 300, 1200), 600)      # 300 Hz, and 100 more for each second
         self.each_at_its_own()
 
 
