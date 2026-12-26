@@ -347,7 +347,7 @@ class RepliesDuringMusic(MusicEverywhere):
         self.assertFalse(os.path.exists(self.tmp + "/paplay.raw"))
         self.until(lambda: not any(s.muted for s in self.s), 2)
         self.assertEqual(self.groups[0].session, 1)                                     # the group was never let go
-        self.until(lambda: SUNG.search(self.groups[0].media["media"]["contentId"]))
+        self.until(lambda: self.groups[0].media and SUNG.search(self.groups[0].media["media"]["contentId"]))
         self.until(lambda: self.groups[0].media["playerState"] == ("PAUSED" if paused else "PLAYING"))
 
     def test_a_reply_on_the_desk_is_heard_on_the_desk_only(self):
@@ -369,7 +369,7 @@ class RepliesDuringMusic(MusicEverywhere):
         with open(self.tmp + "/paplay.raw", "rb") as f:
             self.assertEqual(f.read(), tone(0.4))
         self.assertFalse(any(SAID.search(url) for url, _ in self.groups[0].fetched))
-        self.assertEqual([s.muted for s in self.s], [False] * 6)
+        self.until(lambda: not any(s.muted for s in self.s), 1, "somebody stays muted")
 
     def test_killed_while_the_others_are_muted(self):
         self.play()
@@ -453,7 +453,7 @@ class MusicInTeams(House):
         self.assertEqual(self.music("what"), "Low by The Tones, on Studio window, Studio door, Studio bookcase and Studio hall and Studio kitchen and Studio shelf.")
         behind = self.players[-1]
         behind.play.jump = max(0, behind.play.at - 1.5)                                 # it stumbles
-        self.until(lambda: all(p.media["playerState"] == "PAUSED" for p in self.players[:2]), 5, "nobody waits for it")
+        self.until(lambda: all(p.media["playerState"] == "PAUSED" for p in self.players[:2]), 8, "nobody waits for it")           # they compare every 6 s
         self.until(lambda: all(p.media["playerState"] == "PLAYING" for p in self.players), 3)
         at = [p.play.at for p in self.players]
         self.assertLess(max(at) - min(at), 0.15)

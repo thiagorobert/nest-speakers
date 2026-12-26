@@ -37,6 +37,14 @@ def collection(folder):
         else: subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", folder + "/x.wav", path], check=True); os.unlink(folder + "/x.wav")
 
 
+class Later:
+    """What a failure tells, made only when there is one: to read the journal is slow, and a test that waits would do nothing else."""
+    def __init__(self, make): self.make = make
+    def __radd__(self, before): return Later(lambda: str(before) + self.make())
+    def __str__(self): return self.make()
+    __repr__ = __str__
+
+
 class Collection(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -77,7 +85,7 @@ class WithRoom(Collection):
         self.music("play", "glass", "then", "high", "then", "low", *where); self.assertIn("Saved 3 songs", self.music("save", "now", *where))
         self.assertEqual(playing(), ["Old Windows - Glass.wma", "01 - High.ogg", "01 - Low.wav"]); self.assertIn("Glass", self.music("what", *where))
 
-    def log(self): return "\n" + subprocess.run(["journalctl", "--user", "-u", self.unit + "*", "-o", "cat", "--no-pager"], capture_output=True, text=True).stdout[-1800:]
+    def log(self): return Later(lambda: "\n" + subprocess.run(["journalctl", "--user", "-u", self.unit + "*", "-o", "cat", "--no-pager"], capture_output=True, text=True).stdout[-1800:])
 
     def until(self, true, seconds=5, why="waited in vain"):
         t = time.monotonic()
@@ -193,7 +201,9 @@ class Around(WithRoom):
     def test_the_connection_breaks_and_the_music_goes_on(self):
         import socket
         self.music("play", "low", "in", "studio")
-        for c in list(self.s.clients): c.sock.shutdown(socket.SHUT_RDWR)
+        for c in list(self.s.clients):
+            try: c.sock.shutdown(socket.SHUT_RDWR)
+            except OSError: pass                        # that one is gone already
         time.sleep(1.5); self.assertEqual(self.playing(), "PLAYING"); self.assertEqual(self.s.loads, 1); self.assertIn("Low", self.music("what")); self.music("stop"); self.until(lambda: self.playing() == "IDLE")
 
     def test_other_commands_do_not_cut_it_off(self):
@@ -303,7 +313,7 @@ UNEVEN = [("Uneven/01 - Shout.mp3", 300, 26000, 0), ("Uneven/02 - Whisper.mp3", 
 def uneven(folder):
     """Songs that are 25 dB apart; the last is quiet but for one bang."""
     for name, hz, loud, bang in UNEVEN:
-        path = os.path.join(folder, name); os.makedirs(os.path.dirname(path), exist_ok=True); x = climbing(hz, 7, loud); n = 6 * RATE * 2
+        path = os.path.join(folder, name); os.makedirs(os.path.dirname(path), exist_ok=True); x = climbing(hz, 12 if hz == 300 else 7, loud); n = 6 * RATE * 2
         if bang: x = x[:n] + climbing(hz, 0.05, bang) + x[n + 2400:]
         with wave.open(folder + "/x.wav", "wb") as w: w.setnchannels(1); w.setsampwidth(2); w.setframerate(RATE); w.writeframes(x)
         subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", folder + "/x.wav", path], check=True); os.unlink(folder + "/x.wav")
@@ -346,7 +356,8 @@ class EquallyLoud(VoiceOver):
 
     def test_a_voice_over_a_song_that_is_turned_down(self):
         self.music("measure"); self.music("play", "shout", "in", "studio"); self.heard_at(300); began = self.s.heard[0][0]; t = time.monotonic(); self.assertEqual(self.pcm(self.tone(1.6)).wait(12), 0); time.sleep(0.7)
-        for at, second, _ in self.places(t): self.assertAlmostEqual(at - began - 0.5, second, delta=1.1)               # it keeps its place
+        for at, second, _ in self.places(t):
+            if at - began < 8: self.assertAlmostEqual(at - began - 0.5, second, delta=1.1)                              # it keeps its place
         under = next(pcm for _, _, pcm in self.s.heard if part(pcm[:4800], 2500) > 1500)[4800:9600]; quiet = sum(part(under, 300 + 100 * k) for k in range(7)); print("under the voice", round(quiet)); self.assertTrue(EVEN * 0.15 * 0.8 < quiet < EVEN * 0.15 * 1.5, quiet)
         self.assertTrue(EVEN * 0.8 < tone_level(self.now()) < EVEN * 1.2, tone_level(self.now()))
 

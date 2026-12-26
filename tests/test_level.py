@@ -138,7 +138,7 @@ class LeadsAndIsCutOff(Levels):
         self.until(lambda: self.s[DOOR].muted, 1)
         p.send_signal(signal.SIGTERM)
         self.sings()
-        self.assertEqual(self.muted(), [DOOR])
+        self.until(lambda: self.muted() == [DOOR], 1, "the others are heard again")             # right behind the beginning of the song
         self.assertEqual([m for _, _, m in self.s[DOOR].volumes if m], [True] * len([1 for _, _, m in self.s[DOOR].volumes if m]))
         n = next(i for i, (_, _, m) in enumerate(self.s[DOOR].volumes) if m)
         self.assertTrue(all(m for _, _, m in self.s[DOOR].volumes[n:]), "heard for a moment in the dictation")
