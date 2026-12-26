@@ -1,0 +1,997 @@
+#!/bin/sh
+""":"
+exec "$(dirname "$(readlink -f "$0")")/.venv/bin/python" -I "$0" "$@"
+"""
+# The three lines above start it with the Python that install.sh put beside it.
+__doc__ = """speaker: talk and play sound on the Nest and other Cast speakers in the house.
+
+  speaker list [house]                  the speakers on the network, and the short names to use; house: is it one team, and who is missing
+  speaker status [room | house]         volume, and what is playing
+  speaker say <room> "text"             say it, in the voice of your `say`   (--volume 40: only for this; without text: from stdin)
+  speaker play <room> <file or url>     play a sound file or a web address
+  speaker volume <room> [0-100]         show or set the volume
+  speaker mute | unmute <room>
+  speaker pause | resume | stop <room>  whatever plays there
+  speaker replies [<room> [--volume N] | off]   where another program reads aloud (an AI assistant's replies): in that room instead of on the headphones
+  speaker everything [<room> | off | toggle <room>]   all the sound of this computer in that room instead of on the headphones
+
+With `everything` on, `replies` still decides where the replies are read. Without a word, both say how it is now.
+A room is part of its name (bathroom), or a word from ~/.config/speaker/rooms (desk = Studio shelf). `say` and `play` never interrupt what somebody else is playing there.
+All speakers at once: house, everywhere or all, also the name of a speaker group. For say, play, volume, mute, pause, resume, stop, list and status.
+`say --stop`, the stop key and a new dictation stop the speaker as well.
+"""
+# speaker pcm <room> [--rate N] [--volume N] [--or-here]   what `say` uses as its player: raw 16-bit mono sound on stdin
+#   exit: 0 played, 1 broke off, 3 nothing was played (the room is busy, muted, gone). --or-here: then paplay plays it here.
+# speaker closer <id>   a minute after the last sound it closes the player there (closer.py)
+import json, os, select, signal, subprocess, sys, threading, time, types
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+sys.dont_write_bytecode = True
+sys.path.insert(0, HERE)
+import cast, closer, house, rooms                                                                           # noqa: E402
+
+RUN = os.path.join(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}", "speaker")
+SAY = os.environ.get("SPEAKER_SAY") or os.path.expanduser("~/.local/bin/say")
+PLAYER_FILE = os.environ.get("SPEAKER_REPLIES") or os.path.expanduser("~/.cache/speak-replies.player")
+REFERENCE = os.environ.get("SPEAKER_COPY_SINK") or "speaker_copy"      # the silent output that carries what the speaker says, for the Glass's echo remover
+NOTHING = 3
+TAIL_S = 0.25                   # what the speaker reports, one hears 0.15 s later
+QUIET = 0.05                    # a volume under this counts as off
+T0 = time.monotonic()
+
+
+class Refused(Exception):
+    """Nothing was played, and why."""
+
+
+def debug(*a):
+    if os.environ.get("SPEAKER_DEBUG"):
+        print(f"{time.monotonic() - T0:7.3f} @{time.monotonic():.3f}", *a, file=sys.stderr, flush=True)
+
+
+def fail(message, code=1):
+    print(f"speaker: {message}", file=sys.stderr)
+    sys.exit(code)
+
+
+def state_file(name, room):
+    os.makedirs(RUN, mode=0o700, exist_ok=True)
+    return os.path.join(RUN, f"{name}-{room['id'].replace('/', '_')}.json")
+
+
+def note(path, value):
+    """Remember (or, with None, forget) something about a room until the next restart."""
+    if value is None:
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            pass
+        return
+    tmp = f"{path}.{os.getpid()}"
+    with open(tmp, "w") as f:
+        json.dump(value, f)
+    os.replace(tmp, path)
+
+
+def noted(path):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+# ---- reaching a room --------------------------------------------------------------------------------------------------
+def reach(asked):
+    """(room, connection). The remembered address is used at once, and checked at the same time: if somebody else answers
+    there, or nobody, the room is looked for again."""
+    room = rooms.find(asked)
+    for again in (False, True):
+        checked = []
+        by_id = rooms.identity([room], asked)
+        t = threading.Thread(target=lambda: checked.append(rooms.is_it(room, renamed=by_id)), daemon=True)
+        t.start()
+        try:
+            c = cast.Cast(room["host"], room["port"], timeout=1.2 if not again else 4)
+            c.status()
+            t.join(4 if room.get("model") == rooms.GROUP else 1.2)       # a group is asked for on the network, that takes longer
+            if checked and checked[0]:
+                unhush(room, c)
+                return room, c
+            debug("the address belongs to somebody else, or doesn't say", room["host"], checked)
+            c.close()
+            why = "does not say who it is"
+        except cast.CastError as e:
+            why = str(e)
+        if not again:
+            debug("looking for the room again:", why)
+            room = rooms.find_again(asked)
+    raise Refused(f"{room['name']} {why}")
+
+
+def hush_note(room):
+    return state_file("hush", room)
+
+
+def unhush(room, c):
+    """`speaker everything` and `music` mute the speaker while a dictation records. If one was killed then, the next one to come here undoes it."""
+    import everything
+    path = hush_note(room)
+    left = noted(path)
+    if left and not (everything.alive(left.get("pid")) if left.get("pid") else everything.state()):
+        c.set_volume(muted=False)
+        note(path, None)
+
+
+def everything_in(room):
+    """The state of `speaker everything`, if all the sound goes to this room now."""
+    import everything
+    s = everything.state()
+    return s if s and s.get("id") == room["id"] else None
+
+
+def music_place(room):
+    """Where the music service is that plays in this room, by itself or with its team (places as in jukebox.py), or None: no music from here."""
+    if not os.path.isdir(RUN) or not any(n.startswith("music-") and n.endswith(".sock") for n in os.listdir(RUN)):
+        return None
+    import jukebox
+    return next((p for p in jukebox.places() if p == room["id"].replace("/", "_") or room["id"] in jukebox.team(p)), None)
+
+
+def ours(room, c, app):
+    """Is what this app plays something `speaker` started? An idle default player counts as nobody's."""
+    if app.get("appId") != cast.PLAYER:
+        return app.get("sessionId") == (noted(state_file("live", room)) or {}).get("session")       # all the sound, and it was killed
+    media = c.media_status(app)
+    if not media or media.get("playerState") == "IDLE":
+        return True
+    last = (noted(state_file("last", room)) or {}).get("url")
+    return bool(last) and str((media.get("media") or {}).get("contentId")).startswith(last)
+
+
+def describe(app, media=None):
+    name = app.get("displayName") or "another app"
+    title = (((media or {}).get("media") or {}).get("metadata") or {}).get("title")
+    return f"{name} ({title})" if title else name
+
+
+def free_or_refuse(room, c):
+    if everything_in(room):
+        raise Refused(f"{room['name']} plays all the sound of this computer now (speaker everything off ends that)")
+    not_taken(room, c)
+
+
+def let_go(room, c):
+    """Its group plays. Is that only what a `speaker` that was killed left open, or closing at this moment? Then the speaker is free again."""
+    free = lambda: (c.app() or {}).get("appId") not in cast.IN_GROUP
+    for team in [noted(os.path.join(RUN, n)) for n in os.listdir(RUN) if n.startswith("team-") and n.endswith(".json")] if os.path.isdir(RUN) else []:
+        lock = closer.alone(state_file("use", team)) if team and room["id"] in [r["id"] for r in team["members"]] else None
+        if lock:                                        # nobody speaks there now
+            try:
+                k = cast.Cast(team["host"], team["port"], timeout=1.5)
+                k.status()
+                if k.app() and ours(team, k, k.app()):
+                    k.quit(k.app()["sessionId"])
+                k.close()
+            except cast.CastError:
+                pass
+            lock.close()
+    try:
+        c.wait(free, 1.0, "")
+    except cast.CastError:
+        return False
+    return True
+
+
+def not_taken(room, c):
+    place = music_place(room)
+    if place:
+        raise Refused(f"{room['name']} plays music now{'' if place == room['id'].replace('/', '_') else ' together with other speakers'}; music stop ends that")
+    if (c.app() or {}).get("appId") in cast.IN_GROUP and not let_go(room, c):
+        raise Refused(f"{room['name']} is in use: its speaker group is playing. Not interrupting it")
+    app = c.app()
+    if app and not ours(room, c, app):
+        if not c.media and any(n.get("name") == cast.MEDIA for n in app.get("namespaces") or []):
+            try:
+                c.media_status(app)                     # for the title only
+            except cast.CastError:
+                pass
+        raise Refused(f"{room['name']} is in use: {describe(app, c.media)}. Not interrupting it")
+
+
+def player(c):
+    app = c.app()
+    if app and app.get("appId") == cast.PLAYER and app.get("transportId"):
+        return app
+    return c.launch()
+
+
+def use(room, c):
+    """The room is ours to play in as long as what this returns lives, and the player is closed a minute after that."""
+    held = closer.Hold(state_file("use", room))
+    if held.waited:
+        c.status()                                      # it was being closed at this moment
+    closer.ensure(os.path.join(HERE, "speaker"), room, state_file("closer", room))
+    return held
+
+
+def close_later(args):
+    room = next((r for r in rooms.load() if r["id"] == args.room), None) or noted(state_file("team", {"id": args.room}))
+    if room:
+        closer.watch(room, state_file("use", room), state_file("closer", room), lambda: noted(state_file("last", room)), debug)
+
+
+# ---- the volume, for as long as we speak -------------------------------------------------------------------------------
+class Volume:
+    """Changes it for one piece of sound and puts it back, unless somebody turned it meanwhile. What it was is noted, so a
+    killed `speaker` leaves nothing behind: the next one puts it back."""
+    def __init__(self, room, c, wanted):
+        self.room, self.c, self.path, self.set = room, c, state_file("volume", room), None
+        left = noted(self.path)
+        level, muted = c.volume()
+        if left and abs(level - left["set"]) < 0.015:
+            self.was = left["was"]
+            self.set = left["set"]
+        else:
+            self.was = level
+            note(self.path, None)
+        if muted:
+            raise Refused(f"{room['name']} is muted")
+        if wanted is not None and abs(level - wanted) >= 0.015:
+            note(self.path, {"was": self.was, "set": wanted})
+            c.set_volume(level=wanted)
+            self.set = wanted
+        elif wanted is None and self.set is not None:
+            self.back()
+        if wanted is None and self.was < QUIET:
+            raise Refused(f"{room['name']} is turned down to {self.was:.0%}: nobody would hear it (--volume 40 sets it for this)")
+
+    def back(self, wait=2):
+        if self.set is None:
+            return
+        time.sleep(TAIL_S)                              # the last sound is still on its way: not louder all at once
+        try:
+            self.c.status()
+            if abs(self.c.volume()[0] - self.set) < 0.015:
+                self.c.set_volume(level=self.was, timeout=wait)
+            note(self.path, None)
+        except cast.CastError:
+            pass                                        # the note stays: the next one does it
+        self.set = None
+
+
+# ---- the silent copy for the Glass -------------------------------------------------------------------------------------
+class Copy:
+    """What the speaker says, at the time it says it, on an output of this computer that nobody hears. The Glass's ears take
+    `say`'s own output out of what they hear; without this copy they would take the speaker for a person."""
+    AFTER_S = float(os.environ.get("SPEAKER_COPY_DELAY") or 0)
+
+    def __init__(self, rate):
+        self.rate, self.parts, self.p, self.over = rate, [], None, False
+        self.lock = threading.Lock()
+        threading.Thread(target=self.run, daemon=True).start()
+
+    @staticmethod
+    def wanted():
+        """Only while a view from the Glass runs (SPEAKER_COPY=1: always, 0: never)."""
+        told = os.environ.get("SPEAKER_COPY")
+        return told != "0" if told else os.path.exists(os.path.join(os.path.dirname(RUN), "glass-live", "session.json"))
+
+    def add(self, at, pcm):
+        """pcm is heard in the room from the time `at` (monotonic) on."""
+        with self.lock:
+            self.parts = [p for p in self.parts if p[0] < at] + [(at, pcm)]
+
+    def sink(self):
+        have = subprocess.run(["pactl", "list", "short", "sinks"], capture_output=True, text=True, timeout=3).stdout
+        if REFERENCE not in have:
+            subprocess.run(["pactl", "load-module", "module-null-sink", f"sink_name={REFERENCE}",
+                            "sink_properties=device.description=Speaker-copy(silent) priority.session=1 priority.driver=1"],
+                           capture_output=True, timeout=3)
+
+    def run(self):
+        try:
+            self.sink()
+            self.p = subprocess.Popen(["paplay", "--raw", f"--device={REFERENCE}", f"--rate={self.rate}", "--channels=1",
+                                       "--format=s16le", "--latency-msec=40"], stdin=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            step, t0, n = self.rate // 50, time.monotonic(), 0          # 20 ms at a time, by the clock
+            while not self.over:
+                self.p.stdin.write(self.piece(t0 + n / self.rate - self.AFTER_S, step))
+                self.p.stdin.flush()
+                n += step
+                time.sleep(max(0, t0 + n / self.rate - 0.04 - time.monotonic()))
+        except (OSError, ValueError, subprocess.TimeoutExpired) as e:
+            debug("no silent copy:", e)
+
+    def piece(self, t, n):
+        out = bytearray(2 * n)
+        with self.lock:
+            for at, pcm in self.parts:
+                i = round((t - at) * self.rate)                         # where this piece begins in that sound
+                a, b = max(i, 0), min(i + n, len(pcm) // 2)
+                if a < b:
+                    out[2 * (a - i):2 * (b - i)] = pcm[2 * a:2 * b]
+        return bytes(out)
+
+    def close(self):
+        self.over = True
+        if self.p and self.p.poll() is None:
+            self.p.terminate()
+
+
+# ---- speaking ----------------------------------------------------------------------------------------------------------
+class Stopper:
+    """A stop (SIGTERM, Ctrl+C) silences the speaker first and tidies up after that. A signal can come at any moment, so the
+    handler only writes to a pipe, and a thread does the work."""
+    def __init__(self, act):
+        self.act, (self.r, self.w), self.asked = act, os.pipe(), False
+        for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            signal.signal(s, self.ask)
+        self.thread = threading.Thread(target=self.wait, daemon=True)
+        self.thread.start()
+
+    def ask(self, n, _):
+        self.asked = True
+        os.write(self.w, bytes([n]))
+
+    def let_it(self):
+        """If a stop was asked for, it is what ends this process."""
+        if self.asked:
+            self.thread.join(5)
+
+    def wait(self):
+        n = os.read(self.r, 1)[0]
+        try:
+            self.act()
+        finally:
+            os._exit(128 + n)
+
+    def off(self):
+        for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            signal.signal(s, signal.SIG_DFL)
+
+
+def at_stop(act):
+    global STOPPER
+    STOPPER = Stopper(act)
+
+
+def let_it_stop():
+    if STOPPER:
+        STOPPER.let_it()
+
+
+STOPPER = None
+
+
+def here_too():
+    """These functions, for the modules that need them."""
+    return types.SimpleNamespace(**globals())
+
+
+def follow(room, c, app, url, speech, copy):
+    """Keep the queue one item ahead until all is played. Returns the exit status."""
+    import stream
+    queued, playing, seen, quiet = 1, -1, None, 0           # items queued; the one playing; the last state; since when it is idle
+    moved, news = time.monotonic(), None                    # when something last happened
+    while True:
+        media, now = c.media, time.monotonic()
+        state, address = media.get("playerState"), (media.get("media") or {}).get("contentId")
+        if (state, address) != seen:
+            seen = state, address
+            debug("state", state, media.get("idleReason") or "", (address or "").rsplit("/", 1)[-1],
+                  "given out", [round(len(i) / 2 / speech.rate, 2) for i in speech.items])
+        if (state, address, len(speech.items), speech.came) != news:
+            moved, news = now, (state, address, len(speech.items), speech.came)
+        if now - moved > {"PLAYING": stream.MAX_S + 60, "PAUSED": 900}.get(state, 90):
+            c.control(app, "STOP", timeout=0)               # left paused, or stuck
+            raise Refused(f"nothing happens on {room['name']} any more")
+        if c.lost:
+            raise Refused(f"the connection to {room['name']} broke")
+        if address and not address.startswith(url) or (c.app() or {}).get("sessionId") != app["sessionId"]:
+            return 1                                        # something else plays there now: leave everything as it is
+        k = int(address.rsplit("/", 1)[1]) if address else -1
+        if state == "PLAYING" and k > playing and k < len(speech.items):
+            playing = k
+            if copy:
+                copy.add(media["at"], speech.items[k])
+        with speech.more:
+            given, closed = len(speech.items), speech.closed
+        if state == "IDLE" and media.get("idleReason"):
+            if media["idleReason"] in ("CANCELLED", "INTERRUPTED"):
+                return 1                                    # stopped, or replaced
+            if closed and (k >= given - 1 or media["idleReason"] == "ERROR"):
+                return 0 if speech.items else NOTHING       # NOTHING: no sound came, the voice failed or was stopped
+            quiet = quiet or now
+            if now - quiet > 0.6 and not closed:            # it ended before the next item was in the queue: begin again
+                debug("the queue ran out: a new one from item", k + 1)
+                c.queue(app, [f"{url}/{k + 1}"], "audio/wav")
+                queued, quiet = k + 2, 0
+        else:
+            quiet = 0
+            if queued == given and not closed and media.get("mediaSessionId") is not None and state != "IDLE":
+                c.queue(app, [f"{url}/{queued}"], "audio/wav", insert=True, timeout=0)
+                queued += 1
+        with c.changed:
+            c.changed.wait(0.01)
+
+
+def why_here(why):
+    """A note on the screen: never the headphones without a word why."""
+    if os.environ.get("DBUS_SESSION_BUS_ADDRESS"):
+        try:
+            subprocess.Popen(["notify-send", "-t", "8000", "-i", "audio-headphones", "Read on the headphones", why], stdin=subprocess.DEVNULL,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        except OSError:
+            pass
+
+
+def pcm(args):
+    """Play raw sound from stdin in a room, from its first piece on."""
+    import stream
+    here = args.or_here and ["paplay", "--raw", f"--rate={args.rate}", "--channels=1", "--format=s16le"]
+    try:
+        many = house.several(args.room)
+    except rooms.NoRoom:
+        many = None                                     # said below
+    if many:
+        return pcm_house(args, many, here)
+    c = volume = copy = None
+    done = threading.Event()
+
+    def stop():
+        debug("stop asked")
+        if c and app_:
+            try:
+                if c.media.get("mediaSessionId") is not None:
+                    c.control(app_[0], "STOP", timeout=0)
+                    debug("STOP sent")
+            except cast.CastError:
+                pass
+        if copy:
+            copy.close()
+        if c and app_:
+            end = time.monotonic() + 1
+            while time.monotonic() < end and c.media.get("playerState") != "IDLE" and not c.lost:
+                time.sleep(0.01)
+            debug("the speaker says", c.media.get("playerState"))
+        if volume:
+            volume.back(wait=1)
+    app_ = []
+    try:                                                # all the sound goes to that room: the voice joins it there
+        there = rooms.find(args.room)
+        s = everything_in(there)
+        music = music_place(there)
+    except rooms.NoRoom:
+        s = music = None
+    if music:                                           # and with music from here, its service says it over the music
+        import jukebox
+        only = None if music == there["id"].replace("/", "_") else there["id"]
+        if only:                                        # the other speakers are muted meanwhile: not before there is a word to say
+            select.select([sys.stdin], [], [])
+        code = jukebox.speak(music, args.rate, only)
+        if code is not None:
+            return code
+    if s:
+        os.execvp("paplay", ["paplay", "--raw", f"--device={s['voice']}", f"--rate={args.rate}", "--channels=1", "--format=s16le",
+                             "--latency-msec=60"])
+    stopper = Stopper(stop)
+    try:
+        room, c = reach(args.room)
+        debug("reached", room["name"], room["host"])
+        free_or_refuse(room, c)
+        held = use(room, c)                                                                                 # noqa: F841
+        volume = Volume(room, c, args.volume)
+        fd = sys.stdin.fileno()
+        speech = stream.Speech(lambda: os.read(fd, 1 << 16), args.rate)
+        if Copy.wanted():
+            copy = Copy(args.rate)
+        server, url = stream.serve(c.local, room["host"], speech.body)
+        app = player(c)
+        app_.append(app)
+        debug("player ready")
+        note(state_file("last", room), {"url": url, "session": app["sessionId"]})
+        c.queue(app, [f"{url}/0"], "audio/wav", timeout=0)
+        if not speech.asked.wait(4):
+            raise Refused(f"{room['name']} did not fetch the sound from port {server.server_port} of this computer (a firewall?)")
+        debug("the speaker fetches")
+    except (Refused, rooms.NoRoom, cast.CastError, OSError) as e:
+        if volume:
+            volume.back()
+        print(f"speaker: {e}" + ("; playing it here" if here else ""), file=sys.stderr)
+        if not here:
+            return NOTHING
+        if copy:
+            copy.close()
+        stopper.off()
+        why_here(str(e))
+        os.execvp(here[0], here)
+
+    try:
+        return follow(room, c, app, url, speech, copy)
+    except (Refused, cast.CastError) as e:
+        print(f"speaker: {e}", file=sys.stderr)
+        return 1
+    finally:
+        if copy:
+            copy.close()
+        stopper.let_it()
+        volume.back()
+        server.shutdown()
+        done.set()
+
+
+def pcm_house(args, many, here):
+    """Raw sound from stdin, everywhere at once."""
+    seen = house.Seen(many)
+    fd = sys.stdin.fileno()
+    code, left_out, speech = house.speak(here_too(), seen, lambda: os.read(fd, 1 << 16), args.rate, args.volume)
+    house.refresh()
+    if left_out:
+        print(f"speaker: {'; '.join(left_out)}", file=sys.stderr)
+    if code == NOTHING and here:
+        why_here("; ".join(left_out) or "No speaker could play it.")
+        p = subprocess.Popen(here, stdin=subprocess.PIPE)
+        for at in range(1 << 30):
+            b = speech.items[at] if at < len(speech.items) else (speech.item(at) or b"")[44:]
+            if not b:
+                break
+            p.stdin.write(b)
+            p.stdin.flush()
+        p.stdin.close()
+        return p.wait()
+    return code
+
+
+def say(args):
+    """`say` makes the voice (its engines, settings and rules) and this command is its player."""
+    text = " ".join(args.text) if args.text else sys.stdin.read()
+    if not text.strip():
+        fail("nothing to say", 2)
+    if not has_player_setting():
+        fail(f"{SAY} can't play in a room yet (no SAY_PLAYER in it)")
+    many = house.several(args.room)
+    room = many if isinstance(many, dict) else {"id": "house"} if many else rooms.find(args.room)
+    os.environ["SAY_PLAYER"] = player_command(room, args.volume)
+    words = os.memfd_create("say")                      # not on the command line, where `ps` shows it
+    os.write(words, text.encode("utf-8", "surrogateescape"))
+    os.lseek(words, 0, os.SEEK_SET)
+    os.dup2(words, 0)
+    os.execv(SAY, [SAY])
+
+
+def has_player_setting():
+    try:
+        with open(SAY) as f:
+            return "SAY_PLAYER" in f.read()
+    except OSError:
+        return False
+
+
+def player_command(room, volume, *more):
+    """The words of the command, one per line. The room by its identity: that stays, whatever it or another speaker is called one day."""
+    me = os.path.join(HERE, "speaker")
+    return "\n".join([me, "pcm", *more, *(["--volume", str(round(volume * 100))] if volume is not None else []), "--", room["id"]])
+
+
+# ---- playing files -----------------------------------------------------------------------------------------------------
+def play(args):
+    import stream
+    web = "://" in args.what
+    path = None if web else os.path.realpath(args.what)
+    if not web and not os.path.isfile(path):
+        fail(f"no such file: {args.what}")
+    many = house.several(args.room)
+    if many:
+        return play_house(many, args.what, path)
+    room, c = reach(args.room)
+    free_or_refuse(room, c)
+    held = use(room, c)                                 # also in the copy of this process that serves the file
+    level, muted = c.volume()
+    server = None
+    if web:
+        url, kind = args.what, stream.mime(args.what.split("?")[0])
+    else:
+        server, url = stream.serve(c.local, room["host"], stream.file_body(path), os.path.splitext(path)[1].lower())
+        kind = stream.mime(path)
+    app = player(c)
+    note(state_file("last", room), {"url": url, "session": app["sessionId"]})
+    c.load(app, url, kind, title=None if web else os.path.basename(path), timeout=15)
+    c.wait(lambda: c.media.get("playerState") == "PLAYING" or c.media.get("idleReason"), 15, "it did not start")
+    if c.media.get("playerState") != "PLAYING":
+        fail(f"{room['name']} can't play it ({c.media.get('idleReason')})")
+    print(f"playing on {room['name']}, volume {level:.0%}{', but it is muted' if muted else ''}")
+    if not server:
+        return 0
+    # The speaker fetches the file from here while it plays, so a copy of this process stays until it has ended.
+    sys.stdout.flush()
+    if os.fork():
+        os._exit(0)
+    os.setsid()
+    null = os.open(os.devnull, os.O_RDWR)
+    for fd in (0, 1, 2):
+        os.dup2(null, fd)
+    # Threads don't live on in the copy: it serves and watches for itself.
+    c = cast.Cast(room["host"], room["port"])
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    c.status()
+    end = time.monotonic() + 12 * 3600
+    while time.monotonic() < end:
+        app = c.app()
+        if c.lost or not app or app.get("appId") != cast.PLAYER:
+            break
+        media = c.media_status(app)
+        if media.get("playerState") == "IDLE" or not media or (media.get("media") or {"contentId": url}).get("contentId") != url:
+            break
+        time.sleep(2)
+    held.close()
+    os._exit(0)
+
+
+def play_house(many, what, path):
+    """Everywhere at once. The speakers fetch it from here while they play, so a copy of this process stays until all have ended."""
+    import stream
+    r, w = os.pipe()
+    if os.fork():
+        os.close(w)
+        with os.fdopen(r) as f:
+            code, _, said = f.read().partition(" ")
+        print(said, file=sys.stdout if code == "0" else sys.stderr)
+        return int(code or 1)
+    os.close(r)
+    os.setsid()
+
+    def tell(code, words):
+        nonlocal w
+        if w is not None:
+            os.write(w, f"{code} {words}".encode())
+            os.close(w)
+            w = None
+    null = os.open(os.devnull, os.O_RDWR)
+    for fd in (0, 1, 2):
+        os.dup2(null, fd)
+    code, server = NOTHING, None
+    all_ = house.Together(here_too(), house.Seen(many))
+    at_stop(lambda: (all_.stop(), all_.close(1)))
+    try:
+        if all_.parts:
+            if path:
+                server, address = stream.serve(all_.local(), all_.addresses(), stream.file_body(path), os.path.splitext(path)[1].lower())
+            else:
+                address = what
+            if all_.open():
+                sorry = lambda: "".join(f"; {x}" for x in all_.left_out)
+                if all_.play(address, address, stream.mime(path or what.split("?")[0]), copy=lambda at: tell(0, f"playing on {rooms.listed([p.name for p in all_.ready])}{sorry()}")):
+                    code = 0
+        tell(NOTHING, "speaker: " + ("; ".join(all_.left_out) or "it did not start"))
+        house.refresh()
+        time.sleep(5)
+    except Exception as e:
+        tell(1, f"speaker: {e}")
+    finally:
+        let_it_stop()
+        all_.close()
+        os._exit(code)
+
+
+# ---- the rest ----------------------------------------------------------------------------------------------------------
+def of_house(many):
+    seen = house.Seen(many)
+    if not seen.here:
+        fail(seen.sentence())
+    return seen
+
+
+def list_(args):
+    if args.room:
+        many = house.several(args.room)
+        if not many:
+            return status(args)
+        rooms.search(4.0)
+        print(house.Seen(many).sentence())
+        return
+    found = rooms.search(4.0)
+    everything = rooms.load()
+    for r in found:
+        print(f"{rooms.short(everything, r):12} {r['name']}  ({r['model']}, {r['host']})")
+    gone = [r for r in everything if r["id"] not in {f["id"] for f in found}]
+    for r in gone:
+        print(f"{'':12} {r['name']}  not on the network now")
+    if not found:
+        fail("no speaker answers on the network")
+
+
+def status(args):
+    many = house.several(args.room) if args.room else None
+    if many:
+        seen = house.Seen(many)
+        print(seen.sentence())
+        return 0 if seen.here else 1
+    chosen = [args.room] if args.room else [r["id"] for r in rooms.load() or rooms.search(4.0) if r.get("model") != rooms.GROUP]
+    bad = 0
+    for name in chosen:
+        try:
+            room, c = reach(name)
+        except (Refused, rooms.NoRoom, cast.CastError) as e:
+            print(e)
+            bad = 1
+            continue
+        level, muted = c.volume()
+        app, what = c.app(), "nothing is playing"
+        if app:
+            media = c.media_status(app) if any(n.get("name") == cast.MEDIA for n in app.get("namespaces") or []) else {}
+            state = {"PLAYING": "playing", "PAUSED": "paused", "BUFFERING": "loading"}.get(media.get("playerState"))
+            if state:
+                what = f"{state}: {describe(app, media)}"
+            elif everything_in(room):
+                what = "all the sound of this computer goes there"
+            elif app.get("appId") in cast.IN_GROUP:
+                what = "it plays with its speaker group"
+            elif app.get("appId") != cast.PLAYER:
+                what = f"in use by {describe(app)}"
+        print(f"{room['name']}: volume {level:.0%}{', muted' if muted else ''}; {what}")
+        c.close()
+    return bad
+
+
+def volume(args):
+    many = house.several(args.room)
+    if many:
+        seen = of_house(many)
+        for r, c in seen.here:
+            if args.level is not None:
+                c.set_volume(level=args.level)
+                note(state_file("volume", r), None)
+        print("; ".join(f"{r['name']}: volume {c.volume()[0]:.0%}{', muted' if c.volume()[1] else ''}" for r, c in seen.here))
+        return
+    room, c = reach(args.room)
+    if args.level is not None:
+        c.set_volume(level=args.level)
+        note(state_file("volume", room), None)          # this is what it is meant to be now
+    level, muted = c.volume()
+    print(f"{room['name']}: volume {level:.0%}{', muted' if muted else ''}")
+
+
+def mute(args):
+    many = house.several(args.room)
+    if many:
+        seen = of_house(many)
+        for _, c in seen.here:
+            c.set_volume(muted=args.command == "mute")
+        print(f"{rooms.listed([r['name'] for r, _ in seen.here])}: {'muted' if args.command == 'mute' else 'not muted'}")
+        return
+    room, c = reach(args.room)
+    c.set_volume(muted=args.command == "mute")
+    print(f"{room['name']}: {'muted' if c.volume()[1] else f'volume {c.volume()[0]:.0%}'}")
+
+
+def control(args):
+    many = house.several(args.room)
+    if many:
+        return control_house(args, of_house(many))
+    room, c = reach(args.room)
+    app = c.app()
+    kind = {"pause": "PAUSE", "resume": "PLAY", "stop": "STOP"}[args.command]
+    if not app:
+        fail(f"nothing is playing on {room['name']}")
+    try:
+        c.control(app, kind)
+    except cast.CastError as e:
+        if kind != "STOP" or app.get("appId") == cast.PLAYER:
+            fail(f"{room['name']}: {e}")
+        c.quit(app["sessionId"])                        # an app that can't be told to stop is closed
+    print(f"{room['name']}: { {'PAUSE': 'paused', 'PLAY': 'going on', 'STOP': 'stopped'}[kind]}")
+
+
+def control_house(args, seen):
+    """Whatever plays on any of them, alone or in a team."""
+    kind, done = {"pause": "PAUSE", "resume": "PLAY", "stop": "STOP"}[args.command], []
+    playing = [(r["name"], c) for r, c in seen.here if c.app() and c.app().get("appId") not in cast.IN_GROUP]
+    for t in seen.teams:
+        try:
+            c = cast.Cast(t["host"], t["port"], timeout=2)
+            c.status()
+            playing += [(t["name"], c)] if c.app() else []
+        except cast.CastError:
+            pass
+    for name, c in playing:
+        try:
+            c.control(c.app(), kind)
+            done.append(name)
+        except cast.CastError:
+            if kind == "STOP":
+                c.quit(c.app()["sessionId"])            # nothing to stop in it: it is closed
+                done.append(name)
+    if not done:
+        fail("nothing is playing in the house")
+    print(f"{rooms.listed(done)}: { {'PAUSE': 'paused', 'PLAY': 'going on', 'STOP': 'stopped'}[kind]}")
+
+
+def called(ident):
+    return next((r["name"] for r in rooms.load() if r["id"] == ident), ident)
+
+
+def replies(args):
+    if args.room is None:
+        words = (noted_text(PLAYER_FILE) or "").splitlines()
+        print(f"replies are read aloud on {called(words[-1])}" if words else "replies are read aloud on this computer (headphones)")
+        return
+    if args.room == "off":
+        note(PLAYER_FILE, None)
+        subprocess.run("pactl list short modules | awk '/%s/ {print $1}' | xargs -r -n1 pactl unload-module" % REFERENCE, shell=True,
+                       capture_output=True, timeout=5)
+        print("replies are read aloud on this computer again (headphones)")
+        return
+    if not has_player_setting():
+        fail(f"{SAY} can't play in a room yet (no SAY_PLAYER in it)")
+    if house.several(args.room):
+        fail("the replies are read in one room only, or everybody in the house would hear them", 2)
+    room, c = reach(args.room)
+    os.makedirs(os.path.dirname(PLAYER_FILE), exist_ok=True)
+    tmp = PLAYER_FILE + ".tmp"
+    with open(tmp, "w") as f:
+        f.write(player_command(room, args.volume, "--or-here") + "\n")
+    os.replace(tmp, PLAYER_FILE)
+    level, muted = c.volume()
+    print(f"replies are read aloud on {room['name']} from now on, volume {args.volume if args.volume is not None else level:.0%}"
+          + ("; but it is MUTED now, so they stay on the headphones" if muted else "") + "\nback to the headphones: speaker replies off")
+
+
+def everything_(args):
+    import everything, fcntl
+    if args.tidy:
+        return tidy(everything)
+    if args.serve:
+        return serve(everything, args.what)
+    what = args.what
+    if what is None:
+        now = everything.state()
+        print(f"everything goes to {now['room']}, since {time.strftime('%H:%M', time.localtime(now['since']))}" if now
+              else "everything stays on this computer (headphones)")
+        return
+    if what == "toggle" and not args.room:
+        fail("speaker everything toggle <room>", 2)
+    os.makedirs(RUN, mode=0o700, exist_ok=True)
+    with open(os.path.join(RUN, "everything.lock"), "w") as lock:                   # one switch at a time
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        now = everything.state()
+        if what == "toggle":
+            what = "off" if now else args.room
+        if what == "off":
+            everything.stop()
+            print("everything is on this computer again (headphones)")
+            return
+        if house.several(what):
+            fail("all the sound of this computer can go to one room only; for music there is: music play ... in house", 2)
+        room = rooms.find(what)
+        if now and now.get("id") != room["id"]:
+            everything.stop()
+        elif now:
+            print(f"everything goes to {now['room']} already")
+            return
+        why = everything.start(os.path.join(HERE, "speaker"), room["id"])
+        if why:
+            fail(f"{why.rstrip('.')}; everything stays on this computer", NOTHING)
+    print(f"everything goes to {room['name']} from now on\nback to the headphones: speaker everything off")
+
+
+def serve(everything, asked):
+    """The service itself: until it is told to stop, or something goes wrong."""
+    def may_use(room, c):
+        not_taken(room, c)
+        level, muted = c.volume()
+        if muted and not noted(hush_note(room)):        # asked for sound, so it must be heard
+            c.set_volume(muted=False)
+        if level < 0.1:
+            c.set_volume(level=0.1)
+    e = everything.Everything(asked, reach, may_use, hush_note, lambda room, session: note(state_file("live", room), {"session": session}), debug)
+    why = e.run()
+    if why:
+        print(f"speaker: {why}; the sound is on this computer again", file=sys.stderr, flush=True)
+        if e.ours:                                      # it was there, and nobody asked for this
+            tell_here(why)
+    return NOTHING if why and not e.ours else 0
+
+
+def tell_here(why):
+    """It ended by itself: say so, on this computer."""
+    env = {k: v for k, v in os.environ.items() if k != "SAY_PLAYER"}
+    words = [SAY, "Sound on the headphones."]
+    try:
+        if not subprocess.run([SAY, "--speaking"], env=env, capture_output=True, timeout=3).returncode:
+            words = None                                # a reply is being read, and heard here now: any word would end it
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    for command in filter(None, (["notify-send", "-t", "8000", "-i", "audio-headphones", "Sound on the headphones again", why], words)):
+        try:
+            subprocess.run(["systemd-run", "--user", "--quiet", "--collect", *[f"--setenv={k}={env[k]}" for k in ("PATH", "HOME", "XDG_RUNTIME_DIR",
+                            "DISPLAY", "DBUS_SESSION_BUS_ADDRESS") if k in env], *command], env={**env, "XDG_RUNTIME_DIR": f"/run/user/{os.getuid()}"},
+                           capture_output=True, stdin=subprocess.DEVNULL, timeout=5)    # not in our own service: it ends now
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
+
+def tidy(everything):
+    def unmute():
+        done = True
+        for r in rooms.load():
+            if noted(hush_note(r)):
+                try:
+                    reach(r["id"])[1].close()           # reaching it does it; two may have one name
+                except (Refused, rooms.NoRoom, cast.CastError):
+                    done = False
+        return done
+    left = everything.tidy(unmute)
+    if left:                                            # it did not come to its own end
+        print("speaker: tidied up after a service that was killed", file=sys.stderr)
+        tell_here("the service that sends the sound broke off")
+
+
+def noted_text(path):
+    try:
+        with open(path) as f:
+            return f.read()
+    except OSError:
+        return None
+
+
+def percent(text):
+    n = float(text.rstrip("%"))
+    if not 0 <= n <= 100:
+        raise ValueError
+    return n / 100
+
+
+def main(argv):
+    import argparse
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        print(__doc__.strip())
+        return 0 if argv else 2
+    p = argparse.ArgumentParser(prog="speaker", usage="speaker --help")
+    sub = p.add_subparsers(dest="command", required=True)
+    commands = {"list": list_, "status": status, "say": say, "play": play, "volume": volume, "replies": replies, "pcm": pcm, "everything": everything_,
+                "mute": mute, "unmute": mute, "pause": control, "resume": control, "stop": control, "closer": close_later}
+    for name in commands:
+        q = sub.add_parser(name)
+        if name in ("list", "status", "replies"):
+            q.add_argument("room", nargs="?")
+        elif name == "everything":
+            q.add_argument("what", nargs="?")
+            q.add_argument("room", nargs="?")
+            q.add_argument("--serve", action="store_true")                  # these two are for the service only
+            q.add_argument("--tidy", action="store_true")
+        else:
+            q.add_argument("room")
+        if name in ("say", "replies", "pcm"):
+            q.add_argument("--volume", type=percent)
+        if name == "say":
+            q.add_argument("text", nargs="*")
+        if name == "play":
+            q.add_argument("what")
+        if name == "volume":
+            q.add_argument("level", nargs="?", type=percent)
+        if name == "pcm":
+            q.add_argument("--rate", type=int, default=24000)
+            q.add_argument("--or-here", action="store_true")
+    if argv[0] == "say":                                # taken apart by hand: the text may hold anything, dashes too
+        rest, level = argv[1:], None
+        for i in (1, 0):                                # --volume N before or after the room
+            if rest[i:i + 1] == ["--volume"] and len(rest) > i + 1:
+                level = rest[i + 1]
+                del rest[i:i + 2]
+        if not rest or rest[0].startswith("-"):
+            fail('speaker say <room> [--volume 40] "text"', 2)
+        args = p.parse_args(["say", rest[0], *(["--volume", level] if level is not None else [])])
+        args.text = rest[2:] if rest[1:2] == ["--"] else rest[1:]
+    else:
+        args = p.parse_args(argv)
+    try:
+        return commands[args.command](args)
+    except (Refused, rooms.NoRoom) as e:
+        fail(e, NOTHING)
+    except cast.CastError as e:
+        fail(e)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

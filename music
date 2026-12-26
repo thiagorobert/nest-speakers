@@ -1,0 +1,538 @@
+#!/bin/sh
+""":"
+exec "$(dirname "$(readlink -f "$0")")/.venv/bin/python" -I "$0" "$@"
+"""
+# The three lines above start it with the Python that install.sh put beside it.
+__doc__ = """music: play the music of this computer, here or on the speakers in the house. The answers can be read aloud as they are.
+
+  music play <words> [in <room>[, <room> ...]] [--shuffle]     an artist, an album or a song; "everything" plays it all
+                                                      several wishes, one after the other: ... then ... then ...
+  music pause | resume | next | stop [in <room>]      without a room: wherever music plays
+  music what [in <room>]                              what plays now
+  music find <words>                                  what there is, without playing it
+  music save <name> [in <room>]                       keep what plays now as a list; then: music play the <name> list
+  music save <name>: ... then ... then ...            a list of these songs
+  music lists                                         which there are (files in ~/.config/speaker/lists)
+  music index                                         look for new files now (play and find do it too)
+
+The words may be misheard: "Trico quest" finds A Tribe Called Quest. A room is part of a speaker's name, or a word from
+~/.config/speaker/rooms. "in house" or "everywhere" is all of them, also the name of a speaker group. Without a room the music plays on this computer. How loud: speaker volume <room> 30.
+"""
+import importlib.machinery, importlib.util, json, os, random, re, sys, time, types, uuid
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+sys.dont_write_bytecode = True
+sys.path.insert(0, HERE)
+import cast, closer, house, keeper, rooms                                                                          # noqa: E402
+
+ME = os.path.join(HERE, "music")
+LISTS = os.environ.get("MUSIC_LISTS") or os.path.expanduser("~/.config/speaker/lists")
+KEEP = ("path", "codec", "seconds", "title", "artist", "album")
+
+
+class No(Exception):
+    """It can't be done, and why: a sentence."""
+
+
+def speaker():
+    """The `speaker` command, as a module."""
+    loader = importlib.machinery.SourceFileLoader("speaker_command", os.path.join(HERE, "speaker"))
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader("speaker_command", loader))
+    loader.exec_module(module)
+    return module
+
+
+# ---- words -----------------------------------------------------------------------------------------------------------------------------------
+def many(n, one):
+    return f"{n} {one}{'' if n == 1 else 's'}"
+
+
+def said(song):
+    return f"{song['title']} by {song['artist']}" if song["artist"] else song["title"]
+
+
+def split_rooms(words, sure):
+    """("words", [rooms]): what comes after the last "in" (or "on") is a room, unless the whole is a name: "Back in Black"."""
+    text = " ".join(words)
+    m = re.match(r"(.*?)\s*\b(?:in|on)\s+((?:(?!\b(?:in|on)\b).)+)$", text, re.I | re.S) or re.match(r"(.+?)\s+(everywhere|upstairs|downstairs)$", text, re.I | re.S)
+    if not m or m[2].lower() in ("everywhere", "upstairs", "downstairs") and sure and sure(text):
+        return text, []
+    try:
+        return m[1], [r for name in re.split(r"\s*,\s*(?:and\s+)?|\s+and\s+", m[2].strip()) if name for r in named(name)]
+    except rooms.NoRoom as e:
+        if sure and sure(text):
+            return text, []
+        raise No(str(e))
+
+
+def named(name):
+    """The room of this name, or what stands for several: {"id": "house", "many": as house.several says it}."""
+    many = house.several(name)
+    return [{"id": "house", "name": "the whole house" if many is True else many["name"], "many": many} if many else rooms.find(name)]
+
+
+def room_only(words):
+    """The rooms of `music pause in the office`, or [] for wherever it plays."""
+    text = " ".join(words)
+    rest, found = split_rooms(words, None) if text else ("", [])
+    if rest and not found:                              # "music stop bathroom"
+        rest, found = split_rooms(["in", *words], None)
+    if rest:
+        raise No(f"I don't understand {text}.")
+    return found
+
+
+def places_of(found):
+    """[(place, name to say)] of music that plays now."""
+    import jukebox
+    on = jukebox.places()
+    names = {r["id"].replace("/", "_"): r["name"] for r in rooms.load()}
+    teams = {p: jukebox.team(p) for p in on}
+    call = lambda p: "this computer" if p == "here" else names.get(p) or team_name(p) or "a speaker"
+    if not found:
+        return [(p, call(p)) for p in on]
+    out = []
+    for r in found:
+        if r.get("many"):
+            mine = None if r["many"] is True else set(next((g.get("belong") or [] for g in rooms.load() if g["id"] == r["many"]["id"]), []))
+            out += [p for p in on if p != "here" and (mine is None or p in mine or p == r["many"]["id"] or set(teams[p]) and set(teams[p]) <= mine)]
+        elif r["id"].replace("/", "_") in on:
+            out.append(r["id"].replace("/", "_"))
+        else:
+            for p in on:
+                if r["id"] in teams[p]:
+                    raise No(f"{r['name']} plays together with other speakers, as {team_name(p)}. Say it for all of them: in house.")
+    return [(p, call(p)) for p in dict.fromkeys(out)]
+
+
+def team_name(place):
+    import everything, jukebox
+    try:
+        return json.loads(everything.read(jukebox.path(place, "team")))["name"]
+    except (ValueError, KeyError, TypeError):
+        return ""
+
+
+def why_silent():
+    """Music that ended by itself a short time ago left a reason."""
+    import everything, jukebox
+    try:
+        last = max((os.path.join(everything.RUN, n) for n in os.listdir(everything.RUN) if n.startswith("music-") and n.endswith(".why")), key=os.path.getmtime)
+        why = everything.read(last) if time.time() - os.path.getmtime(last) < 900 else ""
+        return f" It ended at {time.strftime('%H:%M', time.localtime(os.path.getmtime(last)))}: {why}." if why else ""
+    except (OSError, ValueError):
+        return ""
+
+
+# ---- the commands ----------------------------------------------------------------------------------------------------------------------------
+def library_now():
+    import library
+    if not os.path.isdir(library.ROOT):
+        raise No("The music folder is not there.")
+    found = library.songs(lambda n: print(f"One moment, looking into {n} new files.", file=sys.stderr, flush=True))
+    if not found:
+        raise No("There is no music in the music folder.")
+    return library, found
+
+
+def lists():
+    """{name: file} of the saved lists: one song in a line, by its place in the music folder."""
+    try:
+        return {n[:-4]: os.path.join(LISTS, n) for n in sorted(os.listdir(LISTS)) if n.endswith(".m3u")}
+    except OSError:
+        return {}
+
+
+def saved(asked, songs, library):
+    """The list that is meant by "the chill list", as a choice, or None."""
+    import difflib
+    m = re.match(r"\s*(?:(?:the|my|our)\s+)?(?:(?:play)?list\s+)?(.+?)(?:\s+(?:play)?list)?\s*$", asked, re.I)
+    is_list, have = bool(re.search(r"\b(play)?list\b", asked, re.I)), {library.plain(n): n for n in lists()}
+    near = difflib.get_close_matches(library.plain(m[1]), have, 1, 0.75 if is_list else 1.0) if m else []
+    if not near:
+        if is_list and have:
+            raise No(f"There is no list {m[1]}. There is {rooms.listed(list(have.values()))}.")
+        return None
+    with open(lists()[have[near[0]]], encoding="utf-8", errors="surrogateescape") as f:
+        wanted = [line.strip("\r\n") for line in f if line.strip() and not line.startswith("#")]
+    by_path = {s.path: s for s in songs}
+    found = [by_path[p] for p in wanted if p in by_path]
+    if not found:
+        raise No(f"The songs of the list {have[near[0]]} are not there any more.")
+    return types.SimpleNamespace(name=f"the {have[near[0]]} list", songs=found, kind="list", others=[], points=1)
+
+
+def wishes(asked, songs, library, choice=None):
+    """Several, one after the other: "... then ... then ...". None when it is a single one."""
+    parts = [w for w in re.split(r"\s*[,;.]?\s*\b(?:and\s+)?(?:then|after that)\b[\s,]*", asked, flags=re.I) if w.strip()]
+    if len(parts) < 2 or choice and choice.points >= library.SURE:
+        return None
+    choices = [library.choose(w, songs) for w in parts]
+    for w, c in zip(parts, choices):
+        if not c.songs:
+            raise nothing(w, c)
+    name = ", then ".join(c.name for c in choices) if len(choices) < 4 else f"{choices[0].name}, then {choices[1].name} and {len(choices) - 2} more wishes"
+    return types.SimpleNamespace(name=name, songs=[s for c in choices for s in c.songs], kind="wishes", others=[], points=1)
+
+
+def save(words):
+    text = " ".join(words)
+    name, _, wanted = text.partition(":")
+    library, songs = library_now()
+    if wanted.strip():
+        one = library.choose(wanted, songs)
+        chosen = wishes(wanted, songs, library, one) or one
+        if not chosen.songs:
+            raise nothing(wanted.strip(), chosen)
+        paths = [s.path for s in chosen.songs]
+    else:
+        import everything, jukebox
+        name, found = split_rooms(words, None)
+        places = places_of(found)
+        if not places:
+            raise No("No music plays, so there is nothing to save. Say which songs: music save, a name, a colon, and the songs with then between them.")
+        paths = [s["path"] for s in json.loads(everything.read(jukebox.path(places[0][0], "json")))["songs"]]
+    name = re.sub(r"\s+", " ", re.sub(r"[^\w\s'-]", " ", re.sub(r"^\s*(the|my|our)\s+|\s+(play)?list\s*$", "", name, flags=re.I))).strip()
+    if not name:
+        raise No("What is the name of the list?")
+    old = next((n for n in lists() if library.plain(n) == library.plain(name)), None)
+    os.makedirs(LISTS, exist_ok=True)
+    path = os.path.join(LISTS, f"{old or name}.m3u")
+    if old:                                             # the one before stays, once
+        os.replace(path, path + ".before")
+    with open(path + ".new", "w", encoding="utf-8", errors="surrogateescape") as f:
+        f.write("\n".join(paths) + "\n")
+    os.replace(path + ".new", path)
+    print(f"Saved {many(len(paths), 'song')} as the {old or name} list{', in place of the one before' if old else ''}.")
+
+
+def lists_(words):
+    have = lists()
+    print(f"There {'are' if len(have) > 1 else 'is'} {rooms.listed(list(have))}." if have else "There are no lists yet.")
+
+
+def nothing(asked, choice):
+    close = f" The closest is {' or '.join(choice.others)}." if choice.others else ""
+    return No(f"I found nothing like {asked}.{close}")
+
+
+def play(words):
+    import jukebox
+    shuffle = "--shuffle" in words
+    words = [w for w in words if w != "--shuffle"]
+    if not words or words[0].lower() in ("in", "on") and room_only(words):
+        return resume(words)
+    library, songs = library_now()
+    is_music = lambda text: library.choose(text, songs).points >= library.SURE
+    asked, found = split_rooms(words, is_music)
+    m = re.search(r"\s*\b(on |in )?shuffled?\b\s*$|^\s*shuffle\s+", asked, re.I)
+    if m and not library.choose(asked, songs).points >= library.SURE:
+        asked, shuffle = (asked[:m.start()] + asked[m.end():]).strip() or "everything", True
+    choice = library.choose(asked, songs)
+    choice = saved(asked, songs, library) or wishes(asked, songs, library, choice) or choice
+    if not choice.songs:
+        raise nothing(asked, choice)
+    if shuffle:
+        random.shuffle(choice.songs)
+    queue = {"id": uuid.uuid4().hex[:12], "name": choice.name, "songs": [{k: getattr(s, k) for k in KEEP} for s in choice.songs]}
+    command, places, bad, teams, missing, wanted = speaker(), [], [], {}, [], set()
+    for r in found:
+        if r.get("many"):
+            these, sorry, ids = everywhere(command, r["many"])
+            missing += [s for s in sorry if s not in missing]
+            wanted |= ids
+            teams.update({t["id"]: t for t in these if t.get("members")})
+            places += [(t["id"], t["name"]) for t in these]
+            continue
+        place = command.music_place(r)
+        if place and place != r["id"].replace("/", "_"):
+            raise No(f"{r['name']} plays together with other speakers now. Say music stop first, or play it in the whole house.")
+        if command.everything_in(r):                    # all the sound of this computer goes there: so does the music
+            places.append(("here", r["name"]))
+        elif (r["id"], r["name"]) not in places:
+            places.append((r["id"], r["name"]))
+    if not places:
+        import everything
+        now = everything.state()
+        places = [("here", now["room"] if now else "this computer")]
+    places = list(dict.fromkeys(places))
+    queue["hold"], queue["kept"] = len(places) > 1 or bool(teams), bool(wanted)
+    ids = [p for p, _ in places] if teams or any(r.get("many") for r in found) else []
+    mine = lambda p: {**queue, "room": teams.get(p), "others": [i for i in ids if i != p]}
+    results = in_parallel(lambda p: jukebox.start(ME, p[0], p[1], mine(p[0])), places)
+    bad = [(p, why) for p, why in zip(places, results) if why]
+    good = [p for p, why in zip(places, results) if not why]
+    if queue["hold"] and good:                          # they start together, half a second from now; a group may first fill what it keeps in hand
+        at = time.monotonic() + (1.5 if teams else 0.5)
+        in_parallel(lambda p: jukebox.ask(p[0], 10, do="go", at=at), good)
+    if wanted and good:                                 # from now on somebody sees to it that every speaker plays
+        keeper.begin(ME, queue, {p: teams.get(p) for p, _ in good if p in ids}, wanted)
+    why = " ".join(sentence(w) for _, w in bad)
+    if not good:
+        raise No(why)
+    what = choice.name if choice.kind != "all" else "everything"
+    count = "" if len(choice.songs) == 1 else f", {many(len(choice.songs), 'song')}{', shuffled' if shuffle else ''}"
+    maybe = f" Or did you mean {' or '.join(choice.others)}?" if choice.others else ""
+    where = "in the whole house" if any(r.get("many") is True for r in found) and not bad else "on " + rooms.listed([n for _, n in good])
+    gone = "".join(" " + sentence(m) for m in missing)
+    print(f"Playing {what}{count}, {where}.{maybe}{gone}{' ' + why if why else ''}{heard(command, [p for p in good if p[0] not in teams])}")
+
+
+def everywhere(command, many):
+    """(the places to play in, [who can't and why], the ids of all that are to play) for the whole house, or a group. Music from here that plays there now
+    ends. One that does not answer is to play too: as soon as it is back."""
+    import jukebox
+    seen = house.Seen(many)
+    if not seen.here:
+        raise No(seen.sentence())
+    ids = {r["id"] for r, _ in seen.here}
+    keeper.end(lambda note: ids & set(note["wanted"]))
+    in_parallel(lambda p: jukebox.ask(p, 10, do="stop"), [p for p in jukebox.places() if p in {i.replace("/", "_") for i in ids} or ids & set(jukebox.team(p))])
+    end, free, out = time.monotonic() + 5, [], [f"{r['name']} does not answer; it plays along when it is back" for r in seen.gone]
+    for r, c in seen.here:
+        while command.music_place(r) and time.monotonic() < end:
+            time.sleep(0.05)
+        try:
+            c.status()
+            command.free_or_refuse(r, c)
+            free.append(r["id"])
+        except (command.Refused, cast.CastError) as e:
+            out.append(str(e))
+    places = seen.cover(free)
+    seen.close()
+    house.refresh()
+    if not places:
+        raise No(" ".join(sentence(x) for x in out))
+    return places, out, set(free) | {r["id"] for r in seen.gone}
+
+
+def heard(command, places):
+    """A word of warning when nobody would hear it."""
+    out = ""
+    for place, name in places:
+        if place != "here":
+            try:
+                level, muted = command.reach(name)[1].volume()
+                out += f" But {name} is muted." if muted else f" But {name} is turned down to {level:.0%}." if level < 0.1 else ""
+            except (command.Refused, rooms.NoRoom, cast.CastError):
+                pass
+    return out
+
+
+def sentence(text):
+    text = text.strip().rstrip(".")
+    return text[:1].upper() + text[1:] + "." * (text[-1:] not in "?!") if text else ""
+
+
+def in_parallel(what, items):
+    import concurrent.futures
+    with concurrent.futures.ThreadPoolExecutor(max(1, len(items))) as pool:
+        return list(pool.map(what, items))
+
+
+def tell(words, do, timeout=15):
+    """Ask it of every place that is meant: [(name, answer)]."""
+    import jukebox
+    found = room_only(words)
+    places = places_of(found)
+    if not places:
+        raise No((f"No music from here plays on {rooms.listed(found, 'or')}." if found else "No music plays.") + why_silent())
+    answers = in_parallel(lambda p: jukebox.ask(p[0], timeout, do=do), places)
+    out = [(name, a) for (_, name), a in zip(places, answers) if a]
+    if not out:
+        raise No("The music does not answer.")
+    return out
+
+
+def older_player():
+    """A player of your own for the headphones, as the user unit "music", has no socket: only stopping it is possible."""
+    import everything, jukebox
+    if "here" not in jukebox.places() and everything.systemctl("is-active", jukebox.UNIT) == "active":
+        everything.systemctl("stop", jukebox.UNIT)
+        return True
+
+
+def stop(words):
+    if not words and older_player():
+        try:
+            tell(words, "stop")
+        except No:
+            pass
+        print("The music is off.")
+        return
+    import jukebox
+    found = room_only(words)
+    asked, all_ = {p for p, _ in places_of(found)}, not found or any(r.get("many") is True for r in found)
+    try:
+        off = [n for n, _ in tell(words, "stop")]
+    except No:
+        if not all_ or not keeper.end():                # nothing plays, but somebody was about to begin again
+            raise
+        print("The music is off.")
+        return
+    for p in keeper.end(lambda note: all_ or set(note["places"]) <= asked):         # what one room was asked for is not the end of the others
+        jukebox.ask(p, 5, do="stop")
+    print(f"The music is off on {rooms.listed(off)}.")
+
+
+def pause(words):
+    done = tell(words, "pause")
+    print(f"Paused on {rooms.listed([n for n, a in done if not a.get('no')] or ['nothing'])}." if any(not a.get("no") for _, a in done) else sentence(done[0][1]["no"]))
+
+
+def resume(words):
+    done = alike(tell(words, "resume"))
+    print(" ".join(sentence(a["no"]) if a.get("no") else f"Going on with {said(a)}, on {n}." for n, a in done))
+
+
+def alike(done):
+    """The teams of the house play the same: one sentence for all of them."""
+    out = []
+    for n, a in done:
+        key = [a.get(k) for k in ("no", "title", "artist", "paused", "left")]
+        same = next((x for x in out if x[0] == key), None)
+        if same:
+            same[1].append(n)
+        else:
+            out.append((key, [n], a))
+    return [(rooms.listed(names), a) for _, names, a in out]
+
+
+def next_(words):
+    done = alike(tell(words, "next"))
+    print(" ".join(sentence(a["no"]) if a.get("no") else f"Next: {said(a)}, on {n}." for n, a in done))
+
+
+def what(words):
+    print(" ".join(f"{said(a)}, {'paused ' if a['paused'] else ''}on {n}.{' ' + str(a['left']) + ' more after it.' if a['left'] else ''}" for n, a in alike(tell(words, "what"))))
+
+
+def find(words):
+    asked = " ".join(words)
+    if not asked:
+        raise No("Find what?")
+    library, songs = library_now()
+    choice = library.choose(asked, songs)
+    if not choice.songs:
+        raise nothing(asked, choice)
+    if choice.kind == "song":
+        s = choice.songs[0]
+        print(f"The song {choice.name}{', from ' + s.album if s.album else ''}.")
+    elif choice.kind in ("album", "folder"):
+        by = {s.by for s in choice.songs if s.by}
+        print(f"The album {choice.name}{' by ' + by.pop() if len(by) == 1 else ''}, {many(len(choice.songs), 'song')}.")
+    else:
+        albums = {}
+        for s in choice.songs:
+            if s.album:
+                albums[library.plain(s.album)] = s.album, albums.get(library.plain(s.album), ("", 0))[1] + 1
+        full = [name for name, n in sorted(albums.values(), key=lambda a: -a[1]) if n > 2]
+        print(f"{choice.name}: {many(len(choice.songs), 'song')}" + (f", with the album{'s' if len(full) > 1 else ''} {rooms.listed(full[:5])}{' and more' if len(full) > 5 else ''}" if full and choice.kind != "all" else "") + ".")
+    if choice.others:
+        print(f"Or did you mean {' or '.join(choice.others)}?")
+
+
+def index(words):
+    _, songs = library_now()
+    print(f"{many(len(songs), 'song')}.")
+
+
+# ---- the services ----------------------------------------------------------------------------------------------------------------------------
+def serve(place):
+    import jukebox
+    command = speaker()
+    with open(jukebox.path(place, "json")) as f:
+        queue = json.load(f)
+    if place == "here":
+        why = jukebox.Here(queue, command.debug).run()
+    else:
+        try:
+            room = queue.get("room") or next(r for r in rooms.load() if r["id"].replace("/", "_") == place)
+            if room.get("model") == rooms.GROUP and not room.get("members"):        # a group by its identity only: its largest team
+                seen = house.Seen(room)
+                seen.close()
+                if not seen.teams:
+                    raise command.Refused(f"No speaker of {room['name']} answers")
+                room = {**seen.teams[0], "id": place}
+            if room.get("members"):                     # a team, by its leader
+                c = cast.Cast(room["host"], room["port"], timeout=4)
+                c.status()
+                command.unhush(room, c)
+            else:
+                room, c = command.reach(room["id"])
+            free = [command.state_file("use", r) for r in [room, *room.get("members", [])]]
+            for _ in range(100):                        # somebody speaks there: let them finish
+                locks = [closer.alone(f) for f in free]
+                [lock.close() for lock in locks if lock]
+                if all(locks):
+                    break
+                jukebox.everything.tell_systemd("WATCHDOG=1")
+                time.sleep(0.2)
+            else:
+                raise command.Refused(f"{room['name']} is speaking")
+            c.status()
+            command.not_taken(room, c)
+            held = command.use(room, c)                 # until we end                   # noqa: F841
+        except (StopIteration, command.Refused, rooms.NoRoom, cast.CastError) as e:
+            jukebox.everything.write(jukebox.path(place, "why"), str(e) or "This speaker is not known")
+            return 1
+        remember = lambda url, session: command.note(command.state_file("last", room), {"url": url, "session": session})
+        copy = lambda rate: command.Copy(rate) if command.Copy.wanted() else None
+        if room.get("members"):
+            command.note(command.state_file("team", room), room)
+        why = jukebox.InRoom(room, c, queue, command.hush_note, remember, copy, command.debug, lambda r: closer.Hold(command.state_file("use", r))).run()
+    if why:
+        print(f"music: {why}", file=sys.stderr, flush=True)
+    return bool(why)
+
+
+def tidy(place):
+    """After a service that was killed: no speaker is left muted, also none that has joined since the start. All at once: one that does not answer
+    must not keep the others waiting, systemd gives us 6 s."""
+    import jukebox
+    command = speaker()
+    room = command.noted(command.state_file("team", {"id": place})) or {}
+    known = {r["id"]: r for r in [*rooms.load(), *room.get("members", []), *([room] if room else [])]}
+
+    def one(r):
+        for _ in range(3):
+            left = command.noted(command.hush_note(r))
+            if not left or jukebox.everything.alive(left.get("pid")):       # that one looks after it itself
+                break
+            try:
+                if r.get("model") == rooms.GROUP:
+                    c = cast.Cast(r["host"], r["port"], timeout=4)
+                    c.status()
+                    command.unhush(r, c)
+                else:
+                    c = command.reach(r["id"])[1]       # reaching it does it
+                c.close()
+            except (command.Refused, rooms.NoRoom, cast.CastError):
+                time.sleep(1)
+    keeper.in_parallel(one, list(known.values()))
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        print(__doc__.strip())
+        return 0 if argv else 2
+    if argv[0] == "--serve":
+        return serve(argv[1])
+    if argv[0] == "--keep":
+        return keeper.Keeper(ME, argv[1], speaker()).run()
+    if argv[0] == "--tidy":
+        return tidy(argv[1])
+    commands = {"play": play, "pause": pause, "resume": resume, "next": next_, "stop": stop, "what": what, "find": find, "index": index, "save": save, "lists": lists_}
+    if argv[0] not in commands:
+        print(f"There is no command {argv[0]}. There is {rooms.listed(list(commands))}.")
+        return 2
+    try:
+        commands[argv[0]](" ".join(argv[1:]).split())
+        return 0
+    except (No, rooms.NoRoom, cast.CastError) as e:
+        print(sentence(str(e)))
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

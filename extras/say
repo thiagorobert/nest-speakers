@@ -1,0 +1,25 @@
+#!/bin/bash
+# say "text"   (or the text on standard input): a small voice for `speaker say`, made by espeak-ng. Newest wins.
+# say --stop      say --speaking   (exit 0 while something is said)
+# It does what `speaker` needs, and so must any voice you put in its place as ~/.local/bin/say:
+#   SAY_PLAYER   the command that plays the sound instead of paplay, one word per line. After its second word it gets --rate=N,
+#                and raw sound on standard input: 16 bit, mono.
+#   say.pid      in $XDG_RUNTIME_DIR: the process that speaks now, the first of its process group.
+set -u
+pidfile=${XDG_RUNTIME_DIR:-/tmp}/say.pid rate=24000
+speaking() { local p; p=$(cat "$pidfile") && [ -n "$p" ] && tr '\0' ' ' < "/proc/$p/cmdline" | grep -q say && echo "$p"; } 2> /dev/null
+quiet() { local p; p=$(speaking) || return 0; kill -TERM -- "-$p" 2> /dev/null; for _ in {1..20}; do [ -d "/proc/$p" ] || break; sleep 0.05; done; }
+case ${1:-} in
+  --stop) quiet; exit 0 ;;
+  --speaking) speaking > /dev/null; exit ;;
+esac
+command -v espeak-ng ffmpeg > /dev/null || { echo "say: espeak-ng and ffmpeg are needed" >&2; exit 1; }
+[ "$(ps -o pgid= -p $$ | tr -d ' ')" = $$ ] || exec setsid -w "$0" "$@"          # a group of our own: --stop ends all of it
+quiet; echo $$ > "$pidfile"
+player=(paplay --raw --rate=$rate --channels=1 --format=s16le)
+if [ -n "${SAY_PLAYER:-}" ]; then mapfile -t p <<< "$SAY_PLAYER"; player=("${p[@]:0:2}" --rate=$rate "${p[@]:2}"); fi
+if [ $# -gt 0 ]; then printf '%s\n' "$*"; else cat; fi | espeak-ng --stdin --stdout \
+  | ffmpeg -v error -i - -f s16le -ar $rate -ac 1 - | "${player[@]}"
+code=${PIPESTATUS[3]}
+[ "$(cat "$pidfile" 2> /dev/null)" = $$ ] && rm -f "$pidfile"
+exit "$code"

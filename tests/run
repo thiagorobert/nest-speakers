@@ -1,0 +1,21 @@
+#!/bin/bash
+# All tests, the classes side by side (each talks to its own stand-in on its own address), in waves: with all at once the timing checks fail.
+#   tests/run            all, about four minutes         tests/run speaker | music | everything | house | dictating | kept      one part of them, half a minute to 90 s
+cd "$(dirname "$0")" || exit 1
+out=$(mktemp -d); trap 'rm -rf "$out"' EXIT
+bad=0
+wave() {        # file Class...: these at once
+  local f=$1 c; shift; local -A pids=()
+  for c; do ../.venv/bin/python -I "./test_$f.py" "$c" > "$out/$c" 2>&1 & pids[$!]=$c; done
+  for p in "${!pids[@]}"; do wait "$p" || { bad=1; cat "$out/${pids[$p]}"; }; done
+}
+for part in "${@:-speaker music everything house dictating kept}"; do for p in $part; do case $p in
+  speaker) wave speaker Speaking NotNow Stopping Closing Commands Parts ;;
+  music) wave music InARoom Around Library Rooms; wave music VoiceOver OnThisComputer ;;
+  everything) wave everything Switching Ends Killed Voice Room ;;
+  house) wave house OneTeam NotAll SeveralTeams Floors Cover Names InStep Entry; wave house MusicEverywhere RepliesDuringMusic MusicGoesOn MusicInTeams ;;
+  dictating) wave house HereOnly HereOnlyLeading HereWhileTheTeamChanges HereALateOne HereDuringAReply HereItSpeaksAlone HereWithoutAConnection ;;
+  kept) wave house Kept KeptJoin KeptSplit KeptLeader KeptPieces KeptAway KeptByHand KeptStop KeptReply ;;
+  *) echo "there is no part $p"; exit 2 ;;
+esac; done; done
+grep -h "^Ran" "$out"/*; [ $bad = 0 ] && echo "all OK"; exit $bad
