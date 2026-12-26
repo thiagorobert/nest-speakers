@@ -16,6 +16,7 @@ RUNTIME = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
 RUN = os.path.join(RUNTIME, "speaker")
 NAME = os.environ.get("SPEAKER_SINK") or "speaker_everything"               # the output; with "_voice" behind it, the voice's
 UNIT = os.environ.get("SPEAKER_UNIT") or "speaker-everything"
+PROPERTIES = os.environ.get("SPEAKER_PROPERTIES", "").split()                # more for each service that is started here: the tests want theirs to stand back
 STATE, WHY = os.path.join(RUN, "everything.json"), os.path.join(RUN, "everything.why")
 DICTATE, GLASS = os.path.join(RUNTIME, "dictate"), os.path.join(RUNTIME, "glass-live", "session.json")
 SAY_PID, REPLIES = os.path.join(RUNTIME, "say.pid"), os.environ.get("SPEAKER_REPLIES") or os.path.expanduser("~/.cache/speak-replies.player")
@@ -607,7 +608,7 @@ def service(unit, why, description, command, *properties):
     systemctl("reset-failed", unit)
     r = subprocess.run(["systemd-run", "--user", "--quiet", "--collect", f"--unit={unit}", "--service-type=notify", f"--description={description}",
                         *[f"--setenv={k}={v}" for k, v in env.items()],
-                        *[x for p in ("PartOf=graphical-session.target", "WatchdogSignal=SIGKILL", *properties) for x in ("-p", p)], *command],
+                        *[x for p in ("PartOf=graphical-session.target", "WatchdogSignal=SIGKILL", *properties, *PROPERTIES) for x in ("-p", p)], *command],
                        capture_output=True, text=True, timeout=70, env=bus())
     if not r.returncode:
         return ""

@@ -243,9 +243,9 @@ class Cast:
         return self.request(app["transportId"], MEDIA, {"type": "LOAD", "sessionId": app["sessionId"], "media": item,
                                                         "autoplay": True, "currentTime": 0}, timeout)
 
-    def queue(self, app, urls, mime, insert=False, timeout=5):
-        """Play these one after the other; insert: after those of the queue that is playing."""
-        return self.queue_items(app, [{"media": {"contentId": u, "contentType": mime, "streamType": "BUFFERED"}, "autoplay": True, "preloadTime": 20}
+    def queue(self, app, urls, mime, insert=False, timeout=5, wait=False):
+        """Play these one after the other; insert: after those of the queue that is playing; wait: loaded, and then it waits for PLAY."""
+        return self.queue_items(app, [{"media": {"contentId": u, "contentType": mime, "streamType": "BUFFERED"}, "autoplay": not wait, "preloadTime": 20}
                                       for u in urls], insert, timeout)
 
     def queue_items(self, app, items, insert=False, timeout=5):

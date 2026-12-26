@@ -18,7 +18,7 @@ voice over the music, then the whole house, and most of the work went into keepi
 ## How it was useful
 
 - The assistant's answers come out of the speaker on the desk, usually 0.1 to 0.3 seconds after the first words are ready, also
-  over music.
+  over music. The voice has a level of its own there, and the music comes back as loud as it was.
 - Six old speakers play our own music in the whole house. Without a group they start 26 to 43 ms apart at best, 0.2 s at worst;
   with a group they keep step by themselves.
 - Speaker groups fall apart now and then, in the middle of a song too. A small watcher brings a silent speaker back, in tests
@@ -50,7 +50,7 @@ voice over the music, then the whole house, and most of the work went into keepi
 `speaker --help` and `music --help` list all commands. Names of your own for rooms, groups, how it works and what was measured:
 [docs/details.md](docs/details.md).
 
-Tests: `tests/run`, about four minutes, silent, with pretend speakers. A few check the timing and fail now and then on a busy computer:
+Tests: `tests/run`, about five minutes, silent, with pretend speakers. A few check the timing and fail now and then on a busy computer:
 repeat those alone.
 
 ## What it can't do

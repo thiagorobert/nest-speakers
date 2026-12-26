@@ -3,7 +3,7 @@
 import http.client, itertools, json, math, os, signal, struct, subprocess, sys, tempfile, threading, time, unittest, wave
 HERE = os.path.dirname(os.path.realpath(__file__)); ROOT = os.path.dirname(HERE)
 sys.dont_write_bytecode = True; sys.path[:0] = [ROOT, HERE]
-import cast, library, rooms, soundbox, standin                                                              # noqa: E402
+import cast, level, library, rooms, soundbox, standin                                                              # noqa: E402
 MUSIC, SPEAKER, COUNT, BIN = os.path.join(ROOT, "music"), os.path.join(ROOT, "speaker"), itertools.count(1), os.path.expanduser("~/.local/bin")
 RATE = 24000
 
@@ -59,7 +59,7 @@ class WithRoom(Collection):
         with open(self.tmp + "/aliases", "w") as f: f.write("# my words\ndesk = Test studio\nGarage = Not there\n")
         self.unit = f"music-test-{os.getpid()}-{n}"
         base = self.box.env if self.box else {"XDG_RUNTIME_DIR": self.tmp + "/run", "LANG": "C.UTF-8"}
-        self.env = {**base, "PATH": f"{BIN}:/usr/bin:/bin", "HOME": self.tmp, "SPEAKER_CACHE": self.tmp + "/rooms.json", "SPEAKER_ALIASES": self.tmp + "/aliases", "SPEAKER_CLOSE": "0", "SPEAKER_SEARCH": "0",
+        self.env = {**base, "PATH": f"{BIN}:/usr/bin:/bin", "HOME": self.tmp, "SPEAKER_CACHE": self.tmp + "/rooms.json", "SPEAKER_ALIASES": self.tmp + "/aliases", "SPEAKER_CLOSE": "0", "SPEAKER_SEARCH": "0", "SPEAKER_PROPERTIES": "Nice=15 CPUWeight=20",
                     "SPEAKER_REPLIES": self.tmp + "/replies", "SPEAKER_DEBUG": "1", "MUSIC_FOLDER": self.folder, "MUSIC_INDEX": self.folder + "/.index.json", "MUSIC_UNIT": self.unit,
                     "SPEAKER_UNIT": "all-" + self.unit, "SPEAKER_SINK": "speaker_everything", "SPEAKER_PORT": str(20000 + (os.getpid() * 40 + n * 10) % 30000), **self.MORE}
         self.addCleanup(lambda: self.systemctl("stop", self.unit, self.unit + "-*", "all-" + self.unit))
@@ -220,7 +220,7 @@ class VoiceOver(WithRoom):
         self.assertAlmostEqual(len(spoken) * 0.1, 2.5, delta=0.25); self.assertLess(spoken[0][0] - t, 1.2)
         for at, second, _ in heard: self.assertAlmostEqual(at - began - 0.5, second, delta=1.1)              # never far from where it would be without the voice
         loud = [part(self.now(), 300 + 100 * k) for k in range(9)]; self.assertGreater(max(loud), 7000)       # and as loud as before
-        under = next(pcm for _, _, pcm in self.s.heard if part(pcm[:4800], 2500) > 1500)[4800:9600]; quiet = max(part(under, 300 + 100 * k) for k in range(9)); self.assertTrue(600 < quiet < 1800, quiet)
+        under = next(pcm for _, _, pcm in self.s.heard if part(pcm[:4800], 2500) > 1500)[4800:9600]; quiet = max(part(under, 300 + 100 * k) for k in range(9)) * 10 ** ((level.db(0.8) - level.db(0.5)) / 20); self.assertTrue(600 < quiet < 1800, quiet)       # as it is heard, at the level of the voice
         self.assertEqual(self.music("what"), "Low by The Tones, on Test studio.")
 
     def test_a_voice_that_comes_in_pieces(self):

@@ -22,6 +22,7 @@ class Standin:
         self.hung = set()                                   # connections that nobody listens to any more, though they are open
         self.live, self.lives, self.lose = None, [], 0      # the live sound it receives; all so far; packets to lose
         self.log, self.volumes, self.heard, self.fetched, self.kinds = [], [], [], [], []
+        self.names = []                                     # the address of each piece in heard
         self.lock, self.clients, self.play = threading.RLock(), [], None
         cert = os.path.join(folder, "standin.pem")
         if not os.path.exists(cert):
@@ -385,6 +386,7 @@ class Play:
             self.s.state(self, "PAUSED" if self.paused else "PLAYING")
             self.first_heard = self.first_heard or time.monotonic()
             at, entry = time.monotonic(), len(self.s.heard)
+            self.s.names.append(item["media"]["contentId"])
             self.s.heard.append((at, rate, b""))
             played, last, loud, given = 0.0, at, None, 0
             if self.s.sink:
@@ -395,9 +397,11 @@ class Play:
                 now = time.monotonic()
                 played += 0 if self.paused else now - last
                 last = now
+                at = at if played else now                  # it waits: heard from later on
                 if self.jump is not None:                   # heard from there on: an entry of its own
                     self.s.heard[entry] = (at, rate, pcm[:int(played * rate) * 2])
                     pcm, start, self.jump, played, at, entry = pcm[int((self.jump - start) * rate) * 2:], self.jump, None, 0.0, now, len(self.s.heard)
+                    self.s.names.append(item["media"]["contentId"])
                     self.s.heard.append((at, rate, b""))
                     self.at = start
                     self.s.state(self, "PLAYING")

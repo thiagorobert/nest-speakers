@@ -180,7 +180,7 @@ class Player:
         quiet = []
         for r, c in self.who:
             try:
-                self.volumes.append(com.Volume(r, c, self.wanted))
+                self.volumes.append(com.own_level(r, c, self.wanted))
             except com.Refused as e:
                 quiet.append(str(e))
         if len(quiet) == len(self.who):

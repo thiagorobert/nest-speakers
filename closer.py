@@ -59,7 +59,7 @@ def ensure(me, room, path):
     keep = {k: v for k, v in os.environ.items() if k.startswith("SPEAKER_") or k in ("HOME", "XDG_RUNTIME_DIR", "LANG")}
     try:                                                # not waited for, and out of our process group: the next stop must not hit it
         subprocess.Popen(["systemd-run", "--user", "--quiet", "--collect", f"--unit={UNIT}-{room['id']}-{os.getpid()}",
-                          "--description=Closes the idle player on a speaker", *[f"--setenv={k}={v}" for k, v in keep.items()],
+                          "--description=Closes the idle player on a speaker", *[f"--setenv={k}={v}" for k, v in keep.items()], *[f"--property={p}" for p in os.environ.get("SPEAKER_PROPERTIES", "").split()],
                           me, "closer", room["id"]], env={**{k: v for k, v in os.environ.items() if k != "NOTIFY_SOCKET"}, "XDG_RUNTIME_DIR": f"/run/user/{os.getuid()}"},
                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
     except OSError:

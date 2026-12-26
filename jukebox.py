@@ -7,7 +7,7 @@ Each listens on a socket of its own: one line of JSON asks (play, go, pause, res
 "voice" comes the voice, as raw sound: a speaker can play only one thing, so the voice goes out with the song mixed under it,
 quietly, and the song goes on behind it from the place it has reached by then."""
 import json, os, re, select, signal, socket, struct, subprocess, tempfile, threading, time, warnings
-import cast, everything, library, rooms, stream
+import cast, everything, level, library, rooms, stream
 with warnings.catch_warnings():
     warnings.simplefilter("ignore")
     import audioop
@@ -85,13 +85,14 @@ def team(place):
         return []
 
 
-def voice(place, rate, only=None):
-    """(connection, "") to the music that plays there and will take a voice now, or (None, why not). only: the one speaker of the team that says it."""
+def voice(place, rate, only=None, loud=None, reply=False):
+    """(connection, "") to the music that plays there and will take a voice now, or (None, why not). only: the one speaker of the team that says it;
+    loud: its level meanwhile, None: that of the music; reply: it is one of `speaker replies`."""
     s = connect(place, 6)
     if not s:
         return None, ""
     try:
-        s.sendall(json.dumps({"do": "voice", "rate": rate, "only": only}).encode() + b"\n")
+        s.sendall(json.dumps({"do": "voice", "rate": rate, "only": only, "level": loud, "reply": reply}).encode() + b"\n")
         line = b""
         while not line.endswith(b"\n"):
             b = s.recv(1)
@@ -122,9 +123,9 @@ def hand_over(s, pieces):
         return 1
 
 
-def speak(place, rate, only=None):
+def speak(place, rate, only=None, loud=None, reply=False):
     """Hand the voice on stdin over to the music that plays there. Returns the exit status of `speaker pcm`, or None: it does not take it."""
-    s, no = voice(place, rate, only)
+    s, no = voice(place, rate, only, loud, reply)
     return hand_over(s, iter(lambda: os.read(0, 1 << 16), None)) if s else None
 
 
@@ -313,9 +314,9 @@ class Player:
 
 # ---- in a room -------------------------------------------------------------------------------------------------------------------------------
 class Bed:
-    """The song under the voice: quiet raw sound from one place in it on."""
-    def __init__(self, song, at, rate, hole=stream.HOLE_S):
-        self.rate, self.used, self.hole = rate, 0, hole
+    """The song under the voice: quiet raw sound from one place in it on. ratio(): how much quieter still, because the voice has a higher level."""
+    def __init__(self, song, at, rate, hole=stream.HOLE_S, ratio=lambda: 1.0):
+        self.rate, self.used, self.hole, self.ratio = rate, 0, hole, ratio
         self.p = subprocess.Popen(["ffmpeg", "-v", "quiet", "-ss", f"{at:.2f}", "-i", "file:" + full(song), "-vn", "-f", "s16le", "-ac", "1", "-ar", str(rate),
                                    "-af", f"volume={DUCK}", "-"], stdout=subprocess.PIPE, stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
@@ -324,7 +325,7 @@ class Bed:
         song = self.p.stdout.read(len(voice)).ljust(len(voice), b"\0")
         self.used += len(voice) + int(self.hole * self.rate) * 2
         self.p.stdout.read(int(self.hole * self.rate) * 2)          # goes by while the speaker takes the next piece
-        return audioop.add(audioop.mul(voice, 2, LIFT), song, 2)
+        return audioop.add(audioop.mul(voice, 2, LIFT), audioop.mul(song, 2, self.ratio()), 2)
 
     def seconds(self):
         return self.used / 2 / self.rate
@@ -420,6 +421,7 @@ class Near:
 class InRoom(Player):
     STEP = 0.05
     LEAD_S = 0.2                                        # the song goes on for this long until the first piece of the voice is heard
+    LOWER_S = 4                                         # the song waits for so long for a speaker that does not go back to its level
     BACK_S = 2.0                                        # from the end of a voice that one of a team spoke alone until the team plays again
     TAIL_S = 0.4                                        # of the song alone under the end of the voice, when its end came as a surprise
 
@@ -754,7 +756,7 @@ class InRoom(Player):
     def where(self):
         """For the other places of the house, and for the keeper: which song, and how far it is ahead of the clock that all processes here share."""
         known, state = self.known, self.state()
-        more = {"id": self.ident, "members": [r["id"] for r in self.members], "paused": state == "PAUSED" and not self.stepping and not self.hold, "voice": bool(self.voice or self.silenced or self.lone)}
+        more = {"id": self.ident, "members": [r["id"] for r in self.members], "paused": state == "PAUSED" and not self.stepping and not self.hold and not self.voice, "voice": bool(self.voice or self.silenced or self.lone)}
         if not known or self.stepping or self.lone or self.c.lost or state != "PLAYING":
             if self.mine() and state == "PLAYING" and not self.c.lost and time.monotonic() - self.changed > 0.5:             # to a second or so: over a slow link nothing better may come
                 more.update(i=self.mine() - 1, about=self.position() - time.monotonic())
@@ -894,23 +896,29 @@ class InRoom(Player):
         who = next((m for m in self.members if m["id"] == only), None)
         if only and not who:
             return r.answer(no="that speaker is not one of them")
-        c = None
-        if who and who["host"] != self.room["host"]:    # another one leads
+        c, leads = None, bool(who) and who["host"] == self.room["host"]
+        if who:                                         # to say it by itself when another one leads, and in any case for its own level
             try:
                 c = cast.Cast(who["host"], who["port"], timeout=2)
                 c.status()
             except cast.CastError as e:
                 self.debug("no way to", who["name"], "but the team:", e)
                 c = c and c.close()
+        alone = c and not leads
         if c and c.volume()[1] or only in self.near and self.near[only].silent():
             if c:
                 c.close()
             return r.answer(no=f"{who['name']} is muted")
-        no = self.mute_others(only) if only and not c else ""
+        no = self.mute_others(only) if only and not alone else ""
         if no:
+            if c:
+                c.close()
             return r.answer(no=no)
+        loud = None
+        if c or not self.members:                       # one speaker says it: at a level of its own
+            loud = level.Volume(who or self.room, c or self.c, r.asked.get("level"), bool(r.asked.get("reply")), firm=True)
         try:
-            self.say_over(r, who if c else None, c)
+            self.say_over(r, who if alone else None, c, loud)
         finally:
             if c:
                 c.close()
@@ -952,8 +960,34 @@ class InRoom(Player):
                 raise Over(LOST)
             self.gather(i, at)
 
-    def say_over(self, r, who=None, c=None):
-        """who: the one of the team that says it by itself, c: the connection to it."""
+    def lower(self, loud, plays=False):
+        """The level of the song again, before the song is (plays: it is there already). A speaker that does not do it now must not end the music, so it is
+        asked again and again."""
+        end = time.monotonic() + self.LOWER_S
+        while not loud.lower(0 if plays else level.TAIL_S - 0.1, 1.5):      # 0.1 s have gone by since its last word
+            if time.monotonic() > end:
+                self.debug("it stays at the level of the voice for now:", loud.room["name"])
+
+                def later():
+                    while self.over is None and not loud.lower(0, 1.5):
+                        time.sleep(1)
+                    loud.end()
+                return threading.Thread(target=later, daemon=True).start()
+            everything.tell_systemd("WATCHDOG=1")
+            time.sleep(0.05)
+        time.sleep(0 if plays else level.SETTLE_S)
+
+    def cut(self, loud):
+        """The music ends in the middle of a voice: silence, and the level as it was."""
+        try:
+            if (self.c.app() or {}).get("sessionId") == self.app["sessionId"] and "/v" in self.address()[len(self.url):] and self.state() != "IDLE":
+                self.c.control(self.app, "STOP", timeout=0)
+        except cast.CastError:
+            pass
+        loud.back(0.1, 1.5)                             # if it can't be told now, tidy() does it
+
+    def say_over(self, r, who=None, c=None, loud=None):
+        """who: the one of the team that says it by itself, c: the connection to it, loud: its level, for as long as nothing but the voice is heard."""
         r.answer(last=False, ok=True)
         speech = (stream.InOne if self.members and not who else stream.Speech)(r.sound, int(r.asked.get("rate") or 24000))
         speech.begin()
@@ -963,7 +997,15 @@ class InRoom(Player):
                 speech.more.wait(0.02)
         if not speech.data:
             return r.answer(code=NOTHING)
-        playing, i, at, song, clock = self.state() == "PLAYING" and bool(self.mine()), self.i, self.position(), self.songs[self.i], time.monotonic()
+        if loud:
+            try:
+                loud.take(True)                         # from now on the knob turns the voice
+            except (cast.CastError, OSError) as e:
+                self.debug("no level of its own:", e)
+                loud = None
+        own = bool(loud) and loud.wanted is not None
+        # (between two songs it says neither PLAYING nor PAUSED: the music goes on after the voice all the same)
+        playing, i, at, song, clock = self.state() != "PAUSED" and bool(self.mine()), self.i, self.position(), self.songs[self.i], time.monotonic()
         team, was = None, at
         if who:
             team = self.c, self.app, self.hole
@@ -975,20 +1017,25 @@ class InRoom(Player):
                 team, no = None, self.mute_others(who["id"])
                 if no:
                     self.go_on(i, at, not playing)
+                    if loud:
+                        loud.end()
                     return r.answer(code=1)
         self.turn += 1
         self.longest = 0.0
-        self.voice = v = {"turn": self.turn, "speech": speech, "bed": Bed(song, at + self.LEAD_S, speech.rate, self.hole) if playing else None, "given": [], "tail": False, "one": threading.Lock()}
+        self.voice = v = {"turn": self.turn, "speech": speech, "bed": Bed(song, at + self.LEAD_S, speech.rate, self.hole, loud.ratio if loud else lambda: 1.0) if playing else None,
+                          "given": [], "tail": False, "one": threading.Lock(), "loud": loud, "own": own}
         copy = self.copy(speech.rate)
         self.debug("the voice, over", song["title"], "at", round(at, 1), "by " + who["name"] if team else "")
         url, code, back, began = f"{self.url}/v{self.turn}", 1, False, None
         try:
-            self.c.queue(self.app, [f"{url}/0"], "audio/wav", timeout=0)
+            self.c.queue(self.app, [f"{url}/0"], "audio/wav", timeout=0, wait=own)
             code, back, began = self.say(r, v, url, i, at, playing, copy)
         except cast.CastError as e:
             self.debug("the voice broke off:", e)
         except Over as e:
             if self.over is not None or not team:
+                if loud:
+                    self.cut(loud)
                 raise
             self.debug("the voice was ended:", e)       # on that one speaker: the team still has its song
         finally:
@@ -1007,8 +1054,11 @@ class InRoom(Player):
                 at += self.LEAD_S + v["bed"].seconds() if v["bed"] else 0
             if team:
                 time.sleep(0.4)                         # until the last word is heard
+            if loud:
+                self.lower(loud)
+            if team:
                 self.home(team, i, at)
-            if team and playing and self.others:        # to where the other places of the house are by then, or they would have to wait for this one
+            if (team or own) and playing and self.others:       # to where the other places of the house are by then, or they would have to wait for this one
                 then = time.monotonic() + self.BACK_S
                 self.go_on(i, was + then - clock, True)
                 while time.monotonic() < then + 4 and not (self.mine() and self.paused()) and not self.c.lost:
@@ -1017,6 +1067,10 @@ class InRoom(Player):
                 self.c.control(self.app, "PLAY", timeout=0)
             else:
                 self.go_on(i, at, not playing)
+        elif loud:
+            self.lower(loud, True)
+        if loud:
+            loud.end()                                  # from now on the knob turns the music
         self.voice = None
         r.answer(code=code)
 
@@ -1028,8 +1082,8 @@ class InRoom(Player):
 
     def say(self, r, v, url, i, at, playing, copy):
         """Keep the queue one piece ahead of the voice, the song behind the last. Returns (exit status, the song is there, when it began)."""
-        speech, queued, last, began, quiet = v["speech"], 1, -1, None, None
-        moved, seen, behind = time.monotonic(), None, False
+        speech, queued, last, began, quiet, loud = v["speech"], 1, -1, None, None, v["loud"]
+        moved, seen, behind, held, of = time.monotonic(), None, False, v["own"], self.of
         while True:
             now = time.monotonic()
             self.check()
@@ -1044,10 +1098,19 @@ class InRoom(Player):
                 moved, seen = now, (address, state, len(v["given"]))
             if now - moved > stream.MAX_S + 30:
                 return 1, False, began
-            if behind and self.mine():
+            if self.of != of and self.mine():
                 self.i = self.mine() - 1
-                return 0, True, began                   # the song is back
+                return 0 if behind else 1, True, began  # the song is back (not behind the voice: the leader of the team was gone, and gather() began again)
             k = int(address.rsplit("/", 1)[1]) if address.startswith(url + "/") else -1
+            if k == 0 and state in ("PAUSED", "PLAYING") and loud and not loud.up:       # it is loaded, and the song is not heard any more
+                try:
+                    loud.rise(1.5)
+                    time.sleep(level.SETTLE_S if held else 0)
+                except cast.CastError as e:
+                    self.debug("the voice at the level of the music:", e)
+            if held and state == "PAUSED" and k == 0:
+                held = False
+                self.c.control(self.app, "PLAY", timeout=0)
             if state == "PLAYING" and k > last and k < len(v["given"]):
                 last, began = k, began or now
                 if copy:
@@ -1070,7 +1133,7 @@ class InRoom(Player):
                 if queued == len(v["given"]) and not done:
                     self.c.queue(self.app, [f"{url}/{queued}"], "audio/wav", insert=True, timeout=0)
                     queued += 1
-                elif done and playing and not behind and not self.lone:
+                elif done and playing and not behind and not self.lone and not v["own"] and not (loud and loud.turned()):
                     behind = True
                     self.of += 1                        # the song from where it will be by then, right behind the last piece
                     then, length = at + self.LEAD_S + v["bed"].seconds(), self.songs[i]["seconds"]

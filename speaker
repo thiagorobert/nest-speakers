@@ -10,6 +10,7 @@ __doc__ = """speaker: talk and play sound on the Nest and other Cast speakers in
   speaker say <room> "text"             say it, in the voice of your `say`   (--volume 40: only for this; without text: from stdin)
   speaker play <room> <file or url>     play a sound file or a web address
   speaker volume <room> [0-100]         show or set the volume
+  speaker turn <room> +4 | -4           a turn of the knob: only what is heard there now (a voice, or what plays); without any sound: the replies
   speaker mute | unmute <room>
   speaker pause | resume | stop <room>  whatever plays there
   speaker replies [<room> [--volume N] | off]   where another program reads aloud (an AI assistant's replies): in that room instead of on the headphones
@@ -23,19 +24,18 @@ All speakers at once: house, everywhere or all, also the name of a speaker group
 # speaker pcm <room> [--rate N] [--volume N] [--or-here]   what `say` uses as its player: raw 16-bit mono sound on stdin
 #   exit: 0 played, 1 broke off, 3 nothing was played (the room is busy, muted, gone). --or-here: then paplay plays it here.
 # speaker closer <id>   a minute after the last sound it closes the player there (closer.py)
-import json, os, select, signal, subprocess, sys, threading, time, types
+import json, math, os, select, signal, subprocess, sys, threading, time, types
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 sys.dont_write_bytecode = True
 sys.path.insert(0, HERE)
-import cast, closer, house, rooms                                                                           # noqa: E402
+import cast, closer, house, level, rooms                                                                           # noqa: E402
 
 RUN = os.path.join(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}", "speaker")
 SAY = os.environ.get("SPEAKER_SAY") or os.path.expanduser("~/.local/bin/say")
 PLAYER_FILE = os.environ.get("SPEAKER_REPLIES") or os.path.expanduser("~/.cache/speak-replies.player")
 REFERENCE = os.environ.get("SPEAKER_COPY_SINK") or "speaker_copy"      # the silent output that carries what the speaker says, for the Glass's echo remover
 NOTHING = 3
-TAIL_S = 0.25                   # what the speaker reports, one hears 0.15 s later
 QUIET = 0.05                    # a volume under this counts as off
 T0 = time.monotonic()
 
@@ -114,8 +114,10 @@ def hush_note(room):
 
 
 def unhush(room, c):
-    """`speaker everything` and `music` mute the speaker while a dictation records. If one was killed then, the next one to come here undoes it."""
+    """`speaker everything` and `music` mute the speaker while a dictation records, and a voice has a level of its own. If one was killed then, the next
+    one to come here undoes it."""
     import everything
+    level.put_back(room, c)
     path = hush_note(room)
     left = noted(path)
     if left and not (everything.alive(left.get("pid")) if left.get("pid") else everything.state()):
@@ -222,42 +224,18 @@ def close_later(args):
 
 
 # ---- the volume, for as long as we speak -------------------------------------------------------------------------------
-class Volume:
-    """Changes it for one piece of sound and puts it back, unless somebody turned it meanwhile. What it was is noted, so a
-    killed `speaker` leaves nothing behind: the next one puts it back."""
-    def __init__(self, room, c, wanted):
-        self.room, self.c, self.path, self.set = room, c, state_file("volume", room), None
-        left = noted(self.path)
-        level, muted = c.volume()
-        if left and abs(level - left["set"]) < 0.015:
-            self.was = left["was"]
-            self.set = left["set"]
-        else:
-            self.was = level
-            note(self.path, None)
-        if muted:
-            raise Refused(f"{room['name']} is muted")
-        if wanted is not None and abs(level - wanted) >= 0.015:
-            note(self.path, {"was": self.was, "set": wanted})
-            c.set_volume(level=wanted)
-            self.set = wanted
-        elif wanted is None and self.set is not None:
-            self.back()
-        if wanted is None and self.was < QUIET:
-            raise Refused(f"{room['name']} is turned down to {self.was:.0%}: nobody would hear it (--volume 40 sets it for this)")
-
-    def back(self, wait=2):
-        if self.set is None:
-            return
-        time.sleep(TAIL_S)                              # the last sound is still on its way: not louder all at once
-        try:
-            self.c.status()
-            if abs(self.c.volume()[0] - self.set) < 0.015:
-                self.c.set_volume(level=self.was, timeout=wait)
-            note(self.path, None)
-        except cast.CastError:
-            pass                                        # the note stays: the next one does it
-        self.set = None
+def own_level(room, c, wanted, reply=False):
+    """The level of a voice that has the speaker for itself (level.py), or Refused: nobody would hear it."""
+    level.put_back(room, c)
+    now, muted = c.volume()
+    if muted:
+        raise Refused(f"{room['name']} is muted")
+    if wanted is None and now < QUIET:
+        raise Refused(f"{room['name']} is turned down to {now:.0%}: nobody would hear it (--volume 40 sets it for this)")
+    v = level.Volume(room, c, wanted, reply)
+    v.take()
+    v.rise()
+    return v
 
 
 # ---- the silent copy for the Glass -------------------------------------------------------------------------------------
@@ -469,7 +447,7 @@ def pcm(args):
         only = None if music == there["id"].replace("/", "_") else there["id"]
         if only:                                        # the other speakers are muted meanwhile: not before there is a word to say
             select.select([sys.stdin], [], [])
-        code = jukebox.speak(music, args.rate, only)
+        code = jukebox.speak(music, args.rate, only, args.volume, args.or_here)
         if code is not None:
             return code
     if s:
@@ -481,7 +459,7 @@ def pcm(args):
         debug("reached", room["name"], room["host"])
         free_or_refuse(room, c)
         held = use(room, c)                                                                                 # noqa: F841
-        volume = Volume(room, c, args.volume)
+        volume = own_level(room, c, args.volume, args.or_here)
         fd = sys.stdin.fileno()
         speech = stream.Speech(lambda: os.read(fd, 1 << 16), args.rate)
         if Copy.wanted():
@@ -587,7 +565,7 @@ def play(args):
     room, c = reach(args.room)
     free_or_refuse(room, c)
     held = use(room, c)                                 # also in the copy of this process that serves the file
-    level, muted = c.volume()
+    loud, muted = c.volume()
     server = None
     if web:
         url, kind = args.what, stream.mime(args.what.split("?")[0])
@@ -600,7 +578,7 @@ def play(args):
     c.wait(lambda: c.media.get("playerState") == "PLAYING" or c.media.get("idleReason"), 15, "it did not start")
     if c.media.get("playerState") != "PLAYING":
         fail(f"{room['name']} can't play it ({c.media.get('idleReason')})")
-    print(f"playing on {room['name']}, volume {level:.0%}{', but it is muted' if muted else ''}")
+    print(f"playing on {room['name']}, volume {loud:.0%}{', but it is muted' if muted else ''}")
     if not server:
         return 0
     # The speaker fetches the file from here while it plays, so a copy of this process stays until it has ended.
@@ -716,7 +694,7 @@ def status(args):
             print(e)
             bad = 1
             continue
-        level, muted = c.volume()
+        loud, muted = c.volume()
         app, what = c.app(), "nothing is playing"
         if app:
             media = c.media_status(app) if any(n.get("name") == cast.MEDIA for n in app.get("namespaces") or []) else {}
@@ -729,7 +707,7 @@ def status(args):
                 what = "it plays with its speaker group"
             elif app.get("appId") != cast.PLAYER:
                 what = f"in use by {describe(app)}"
-        print(f"{room['name']}: volume {level:.0%}{', muted' if muted else ''}; {what}")
+        print(f"{room['name']}: volume {loud:.0%}{', muted' if muted else ''}; {what}")
         c.close()
     return bad
 
@@ -740,16 +718,83 @@ def volume(args):
         seen = of_house(many)
         for r, c in seen.here:
             if args.level is not None:
-                c.set_volume(level=args.level)
-                note(state_file("volume", r), None)
+                level.settle(r, c, args.level)
         print("; ".join(f"{r['name']}: volume {c.volume()[0]:.0%}{', muted' if c.volume()[1] else ''}" for r, c in seen.here))
         return
     room, c = reach(args.room)
-    if args.level is not None:
-        c.set_volume(level=args.level)
-        note(state_file("volume", room), None)          # this is what it is meant to be now
-    level, muted = c.volume()
-    print(f"{room['name']}: volume {level:.0%}{', muted' if muted else ''}")
+    if args.level is not None and not level.settle(room, c, args.level):        # this is what it is meant to be now
+        return print(f"{room['name']}: volume {args.level:.0%}, as soon as the voice is over")
+    loud, muted = c.volume()
+    print(f"{room['name']}: volume {loud:.0%}{', muted' if muted else ''}")
+
+
+def turn(args):
+    """One turn of the knob: what is heard there now gets louder or quieter, and nothing else. A voice: also the next replies, and what plays there comes
+    back as it was. Without any sound it is for the next replies, if they are read there."""
+    if house.several(args.room):
+        fail("turning is for one room only; for all: speaker volume house 30", 2)
+    room, c = reach(args.room)
+    with level.alone(room):
+        voice, replies = level.speaking(room), replies_level(room)
+        if voice:
+            now, what = level.step(voice["set"], args.by), "the voice"
+            level.write(room, {**voice, "set": now})
+            if voice["up"]:                             # else what plays there may still be heard, or again
+                try:
+                    c.set_volume(level=now)
+                except cast.CastError:
+                    level.write(room, voice)
+                    raise
+            if voice["reply"] and replies is not None:
+                replies_level(room, now)
+        elif replies is None or everything_in(room) or plays(room, c):
+            c.status()                                  # another turn may have come first
+            now, what = level.step(c.volume()[0], args.by), "what plays there"
+            c.set_volume(level=now)
+        else:
+            now, what = level.step(replies or c.volume()[0], args.by), "the replies"
+            replies_level(room, now)
+    print(f"{room['name']}: {what}, volume {now:.0%}{', muted' if c.volume()[1] else ''}")
+
+
+def plays(room, c):
+    """Is something heard there now, a voice aside?"""
+    place = music_place(room)
+    if place:
+        import jukebox
+        return not (jukebox.ask(place, 2, do="step") or {}).get("paused")
+    app = c.app()
+    if not app or app.get("appId") in cast.IN_GROUP:
+        return bool(app)                                # a member of a group says no more than that
+    if not any(n.get("name") == cast.MEDIA for n in app.get("namespaces") or []):
+        return app.get("appId") != cast.PLAYER
+    return c.media_status(app).get("playerState") in ("PLAYING", "BUFFERING")
+
+
+def replies_level(room, new=None):
+    """The level of the replies that are read in this room (0: they have none of their own), or None: they are not read there. new: from the next one on."""
+    words = (noted_text(PLAYER_FILE) or "").rstrip("\n").split("\n")
+    at = words.index("--") if "--" in words[:-1] else 0
+    if not at or words[-1] != room["id"] and not named(words[-1], room):
+        return None
+    own = words.index("--volume") + 1 if "--volume" in words[:at] else 0
+    if new is not None:
+        words[own or at:own + 1 if own else at] = [f"{new * 100:.0f}"] if own else ["--volume", f"{new * 100:.0f}"]
+        with open(PLAYER_FILE + ".tmp", "w") as f:
+            f.write("\n".join(words) + "\n")
+        os.replace(PLAYER_FILE + ".tmp", PLAYER_FILE)
+    try:
+        return percent(words[own]) if own else 0
+    except ValueError:
+        return 0
+
+
+def named(asked, room):
+    """Does this word mean the room?"""
+    try:
+        return rooms.find(asked)["id"] == room["id"]
+    except rooms.NoRoom:
+        return False
 
 
 def mute(args):
@@ -832,8 +877,8 @@ def replies(args):
     with open(tmp, "w") as f:
         f.write(player_command(room, args.volume, "--or-here") + "\n")
     os.replace(tmp, PLAYER_FILE)
-    level, muted = c.volume()
-    print(f"replies are read aloud on {room['name']} from now on, volume {args.volume if args.volume is not None else level:.0%}"
+    loud, muted = c.volume()
+    print(f"replies are read aloud on {room['name']} from now on, volume {args.volume if args.volume is not None else loud:.0%}"
           + ("; but it is MUTED now, so they stay on the headphones" if muted else "") + "\nback to the headphones: speaker replies off")
 
 
@@ -879,10 +924,10 @@ def serve(everything, asked):
     """The service itself: until it is told to stop, or something goes wrong."""
     def may_use(room, c):
         not_taken(room, c)
-        level, muted = c.volume()
+        loud, muted = c.volume()
         if muted and not noted(hush_note(room)):        # asked for sound, so it must be heard
             c.set_volume(muted=False)
-        if level < 0.1:
+        if loud < 0.1:
             c.set_volume(level=0.1)
     e = everything.Everything(asked, reach, may_use, hush_note, lambda room, session: note(state_file("live", room), {"session": session}), debug)
     why = e.run()
@@ -949,7 +994,7 @@ def main(argv):
         return 0 if argv else 2
     p = argparse.ArgumentParser(prog="speaker", usage="speaker --help")
     sub = p.add_subparsers(dest="command", required=True)
-    commands = {"list": list_, "status": status, "say": say, "play": play, "volume": volume, "replies": replies, "pcm": pcm, "everything": everything_,
+    commands = {"list": list_, "status": status, "say": say, "play": play, "volume": volume, "turn": turn, "replies": replies, "pcm": pcm, "everything": everything_,
                 "mute": mute, "unmute": mute, "pause": control, "resume": control, "stop": control, "closer": close_later}
     for name in commands:
         q = sub.add_parser(name)
@@ -970,6 +1015,8 @@ def main(argv):
             q.add_argument("what")
         if name == "volume":
             q.add_argument("level", nargs="?", type=percent)
+        if name == "turn":
+            q.add_argument("by", type=lambda text: math.copysign(percent(text.lstrip("+-")), -1 if text[:1] == "-" else 1))
         if name == "pcm":
             q.add_argument("--rate", type=int, default=24000)
             q.add_argument("--or-here", action="store_true")

@@ -37,7 +37,7 @@ class House(test_music.Collection):
             self.addCleanup(s.close)
         self.remember()
         self.env = {"PATH": f"{self.tmp}/bin:/usr/bin:/bin", "HOME": self.tmp, "XDG_RUNTIME_DIR": self.tmp + "/run", "LANG": "C.UTF-8", "SPEAKER_CACHE": self.tmp + "/rooms.json", "SPEAKER_ALIASES": self.tmp + "/aliases",
-                    "SPEAKER_CLOSE": "0", "SPEAKER_SEARCH": "0", "SPEAKER_REPLIES": self.tmp + "/replies", "SPEAKER_DEBUG": "1", "SPEAKER_COPY": "0", "MUSIC_FOLDER": self.folder, "MUSIC_INDEX": self.folder + "/.index.json",
+                    "SPEAKER_CLOSE": "0", "SPEAKER_SEARCH": "0", "SPEAKER_PROPERTIES": "Nice=15 CPUWeight=20", "SPEAKER_REPLIES": self.tmp + "/replies", "SPEAKER_DEBUG": "1", "SPEAKER_COPY": "0", "MUSIC_FOLDER": self.folder, "MUSIC_INDEX": self.folder + "/.index.json",
                     "MUSIC_UNIT": self.unit, "SPEAKER_UNIT": "all-" + self.unit, "SPEAKER_PORT": str(20000 + (os.getpid() * 40 + n * 10) % 30000)}
         self.addCleanup(lambda: self.systemctl("stop", self.unit + "-*"))
 

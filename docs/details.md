@@ -69,7 +69,13 @@ team: the identity of a group means nothing there. It is read when the music sta
 - **In a room** (`jukebox.InRoom`, user unit `music-<id>`): the speaker fetches the files itself from a web server in that service, which answers only this
   speaker, at a random address, and only with songs of the queue. What the speaker can't play (wma, old mpeg) becomes FLAC on the way.
 - **The voice over it:** the speaker plays one thing at a time. So the voice goes out in pieces with the song mixed under it 16 dB lower, and
-  the song is queued behind the last piece, from the place it has reached by then. `--volume` of the replies does not count meanwhile.
+  the song is queued behind the last piece, from the place it has reached by then.
+- **The voice has a level of its own, also over music** (`level.py`): `--volume` of the replies. The song stops, the level changes, the voice speaks, the level goes back, the song
+  begins again; so neither is heard at the level of the other. With pretend speakers it is silent for 0.2 s before the voice and 0.4 s after it (0.1 s when no level is
+  given). What is under the voice is turned down by as much as the voice is louder, by the curve of the Cast software (`CURVE`; not measured on a real speaker). Only the speaker
+  that speaks is changed. Its old level is noted in a file: when the player is killed, `music --tidy` or the next command puts it back.
+- **A knob or a key** (`speaker turn <room> +4`) is for what is heard there at that moment: a voice (at once, and the next replies; the music comes back as it was), else what
+  plays there (this speaker only), else, without any sound or with the music paused, the next replies. With `speaker everything` on there is one level for all of it.
 - **While you dictate, only the speakers near the microphone are silent**, not their team (`jukebox.Near`): each of them has a connection of its own, always open, and a look
   every 20 ms. With pretend speakers the command goes out 4 ms after the key (before: 30). If that connection is gone, a new one takes 0.2 s, or 1.2 s when it is open but
   dead. One that joins the team meanwhile is silent after about half a second; one that falls out stays silent until the dictation is over. What was muted by hand stays so.
@@ -114,7 +120,8 @@ Two files in `$XDG_RUNTIME_DIR` let other programs of yours tell it to be quiet.
 | `stream.py` | the web server for one speaker, and the cutting of speech |
 | `jukebox.py`, `library.py` | the services that play music; index and matching |
 | `everything.py` | the service for all the sound |
+| `level.py` | the levels of the voice and of the music on one speaker |
 | `closer.py`, `keeper.py` | closes the idle player; sees to it that music plays on every speaker |
 | `standin.py`, `tests/soundbox.py` | for the tests: a pretend speaker, and a sound system of its own |
-| `tests/run [part]` | all tests, or one of `speaker music everything house dictating kept`: 10 to 90 s each |
+| `tests/run [part]` | all tests, or one of `speaker music everything house dictating kept level`: 10 to 90 s each |
 | `tests/real_house.py <room>` | plays a song of silence on your real speakers for a minute and tells what they did |

@@ -40,7 +40,7 @@ class WithStandin(unittest.TestCase):
         self.cache(self.s.room())
         self.env = {"PATH": self.tmp + "/bin:/usr/bin:/bin", "HOME": self.tmp + "/home", "XDG_RUNTIME_DIR": self.tmp + "/run",
                     "SPEAKER_CACHE": self.tmp + "/rooms.json", "SPEAKER_PORT": str(self.port), "LANG": "C.UTF-8",
-                    "SPEAKER_REPLIES": self.tmp + "/replies", "SPEAKER_CLOSE": "0", "SPEAKER_SEARCH": "0"}
+                    "SPEAKER_REPLIES": self.tmp + "/replies", "SPEAKER_CLOSE": "0", "SPEAKER_SEARCH": "0", "SPEAKER_PROPERTIES": "Nice=15 CPUWeight=20"}
 
     def cache(self, *found):
         with open(self.tmp + "/rooms.json", "w") as f:

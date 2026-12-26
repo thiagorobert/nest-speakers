@@ -46,7 +46,7 @@ class Box(unittest.TestCase):
         with open(self.tmp + "/rooms.json", "w") as f: json.dump([self.s.room()], f)
         self.unit = f"speaker-test-{os.getpid()}-{n}"
         self.env = {**self.box.env, "PATH": f"{self.tmp}/bin:{BIN}:/usr/bin:/bin", "HOME": self.tmp, "SPEAKER_CACHE": self.tmp + "/rooms.json",
-                    "SPEAKER_REPLIES": self.tmp + "/replies", "SPEAKER_SAY": self.tmp + "/bin/told", "SPEAKER_UNIT": self.unit, "SPEAKER_DEBUG": "1", "SPEAKER_CLOSE": "0", "SPEAKER_SEARCH": "0", **self.MORE}
+                    "SPEAKER_REPLIES": self.tmp + "/replies", "SPEAKER_SAY": self.tmp + "/bin/told", "SPEAKER_UNIT": self.unit, "SPEAKER_DEBUG": "1", "SPEAKER_CLOSE": "0", "SPEAKER_SEARCH": "0", "SPEAKER_PROPERTIES": "Nice=15 CPUWeight=20", **self.MORE}
         self.addCleanup(self.systemctl, "stop", self.unit)
 
     # -- helpers
